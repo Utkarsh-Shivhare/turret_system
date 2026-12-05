@@ -1,0 +1,23 @@
+
+
+.venv/bin/python -m backend.server
+If that port is already taken, stop the old one first:
+
+
+pkill -f "backend.server"
+Frontend (the HUD at http://127.0.0.1:5173/):
+
+
+cd app && npm run dev
+Cameras connected:
+
+
+swift -e 'import AVFoundation
+let types: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera, .external, .deskViewCamera]
+let s = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .unspecified)
+for (i,d) in s.devices.enumerated() { print(i, d.localizedName) }'
+
+
+Visible (EO): rtsp://192.168.144.108:554/stream=1
+Thermal (IR): rtsp://192.168.144.108:555/stream=2
+

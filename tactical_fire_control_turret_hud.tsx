@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import * as api from './app/src/api.js';
+import TacticalCameraFeed from './app/src/Feed.jsx';
 import {
   Crosshair,
   Shield,
@@ -20,444 +22,35 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Minus,
+  Plus,
   Activity,
   Zap,
-  Maximize2
+  Maximize2,
+  Camera
 } from 'lucide-react';
 
-/**
- * Simulated Tactical Camera Canvas Component
- * Renders realistic animated EO (Electro-Optical) or IR (Infrared Thermal) terrain,
- * elevation horizon, moving targets with AI bounding boxes, ballistic tracers, and calibrated reticle.
- */
-// Video shown in the camera feed: H.264 copy of custom datasets/ds 4/DJI_0342.MP4 (utkarsh/app/public)
-const VIDEO_SRC = '/DJI_0342_h264.mp4';
 
-const TacticalCameraFeed = ({
-  stationId,
-  title,
-  sensorMode,
-  aiEnabled,
-  targets,
-  lockedTargetId,
-  onSelectTarget,
-  panAngle,
-  tiltAngle,
-  reticleOffset,
-  irPalette = 'WHITE_HOT',
-  confidenceThreshold = 0.65,
-  isFiring = false,
-  isReadOnly = false,
-  ammoCount = 250
-}) => {
-  const canvasRef = useRef(null);
-  const containerRef = useRef(null);
-  const targetScreenCoordsRef = useRef([]);
-  const videoRef = useRef(null);
-
-  // Live video source (replaces the simulated terrain background)
-  useEffect(() => {
-    const v = document.createElement('video');
-    v.src = VIDEO_SRC;
-    v.muted = true;
-    v.loop = true;
-    v.playsInline = true;
-    v.autoplay = true;
-    v.play().catch(() => {});
-    videoRef.current = v;
-    return () => {
-      v.pause();
-      v.removeAttribute('src');
-      v.load();
-      videoRef.current = null;
-    };
-  }, []);
-
-  // Handle canvas resize cleanly without CLS
-  useEffect(() => {
-    const updateSize = () => {
-      if (containerRef.current && canvasRef.current) {
-        const { clientWidth, clientHeight } = containerRef.current;
-        if (canvasRef.current.width !== clientWidth || canvasRef.current.height !== clientHeight) {
-          canvasRef.current.width = clientWidth;
-          canvasRef.current.height = clientHeight;
-        }
-      }
-    };
-    updateSize();
-    window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
-  }, []);
-
-  // Main 60FPS tactical simulation render loop
-  useEffect(() => {
-    let animationFrameId;
-    let frameCount = 0;
-
-    const render = () => {
-      frameCount++;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      const w = canvas.width;
-      const h = canvas.height;
-      if (w === 0 || h === 0) {
-        animationFrameId = requestAnimationFrame(render);
-        return;
-      }
-
-      // 1. Background & Sensor Palette Styling
-      ctx.save();
-      if (sensorMode === 'EO') {
-        // Electro-Optical low-light/daylight tactical green-slate sky & terrain
-        const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
-        skyGrad.addColorStop(0, '#0b191e');
-        skyGrad.addColorStop(0.55, '#162b29');
-        skyGrad.addColorStop(1, '#0d1714');
-        ctx.fillStyle = skyGrad;
-        ctx.fillRect(0, 0, w, h);
-      } else {
-        // Infrared Thermal palettes
-        if (irPalette === 'BLACK_HOT') {
-          ctx.fillStyle = '#d4d8dd';
-        } else if (irPalette === 'IRONBOW') {
-          const ironGrad = ctx.createLinearGradient(0, 0, 0, h);
-          ironGrad.addColorStop(0, '#120726');
-          ironGrad.addColorStop(0.6, '#2d114d');
-          ironGrad.addColorStop(1, '#1a092e');
-          ctx.fillStyle = ironGrad;
-        } else {
-          // WHITE_HOT default
-          ctx.fillStyle = '#090b0d';
-        }
-        ctx.fillRect(0, 0, w, h);
-      }
-
-      // Apply camera recoil shake when firing MMG
-      const shakeX = isFiring ? (Math.random() - 0.5) * 7 : 0;
-      const shakeY = isFiring ? (Math.random() - 0.5) * 7 : 0;
-
-      // Convert Pan/Tilt degrees to pixel parallax offsets
-      const pxOffsetX = -panAngle * 6.5 + shakeX;
-      const pxOffsetY = tiltAngle * 6.5 + shakeY;
-
-      // Video feed (cover-fit); IR mode renders it monochrome
-      const vid = videoRef.current;
-      if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
-        const s = Math.max(w / vid.videoWidth, h / vid.videoHeight);
-        const dw = vid.videoWidth * s;
-        const dh = vid.videoHeight * s;
-        ctx.save();
-        ctx.filter =
-          sensorMode === 'IR'
-            ? irPalette === 'BLACK_HOT'
-              ? 'grayscale(1) invert(1) contrast(1.2)'
-              : 'grayscale(1) contrast(1.2)'
-            : 'none';
-        ctx.drawImage(vid, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        ctx.restore();
-      }
-
-      // 2. Tactical Horizon (kept for target placement; terrain drawing removed)
-      const horizonY = h * 0.48 + pxOffsetY;
-
-      // 3. Render Simulated Targets & AI Detection Bounding Boxes
-      const coordsSnapshot = [];
-      targets.forEach((tgt) => {
-        // Smooth continuous movement in world space
-        const t = frameCount * 0.012;
-        const dynamicWorldX = tgt.baseX + Math.sin(t * tgt.speed + tgt.phase) * tgt.patrolRadius;
-        const dynamicWorldY =
-          tgt.type === 'UAV_DRONE'
-            ? tgt.baseY + Math.cos(t * tgt.speed * 1.4 + tgt.phase) * 18
-            : tgt.baseY + Math.sin(t * 0.6 + tgt.phase) * 4;
-
-        const screenX = w / 2 + dynamicWorldX + pxOffsetX;
-        const screenY = horizonY + dynamicWorldY;
-        const boxW = tgt.width;
-        const boxH = tgt.height;
-
-        coordsSnapshot.push({
-          id: tgt.id,
-          x: screenX - boxW / 2,
-          y: screenY - boxH / 2,
-          w: boxW,
-          h: boxH
-        });
-
-        // Draw target silhouette (High heat signature in IR, tactical silhouette in EO)
-        ctx.save();
-        if (sensorMode === 'IR') {
-          if (irPalette === 'BLACK_HOT') {
-            ctx.fillStyle = '#111317';
-            ctx.shadowColor = 'rgba(0,0,0,0.4)';
-          } else if (irPalette === 'IRONBOW') {
-            ctx.fillStyle = '#fde047';
-            ctx.shadowColor = '#f97316';
-          } else {
-            ctx.fillStyle = '#ffffff';
-            ctx.shadowColor = 'rgba(255,255,255,0.65)';
-          }
-          ctx.shadowBlur = 12;
-        } else {
-          ctx.fillStyle = '#334155';
-          ctx.strokeStyle = '#94a3b8';
-          ctx.lineWidth = 1.2;
-        }
-
-        if (tgt.type === 'ARMORED_APC') {
-          // Hull + Turret shape
-          ctx.fillRect(screenX - boxW * 0.36, screenY - boxH * 0.12, boxW * 0.72, boxH * 0.34);
-          ctx.fillRect(screenX - boxW * 0.18, screenY - boxH * 0.32, boxW * 0.36, boxH * 0.22);
-          if (sensorMode === 'EO') {
-            ctx.strokeRect(screenX - boxW * 0.36, screenY - boxH * 0.12, boxW * 0.72, boxH * 0.34);
-          }
-        } else if (tgt.type === 'UAV_DRONE') {
-          // Quad/Fixed-wing silhouette
-          ctx.beginPath();
-          ctx.moveTo(screenX - boxW * 0.38, screenY);
-          ctx.lineTo(screenX, screenY - boxH * 0.16);
-          ctx.lineTo(screenX + boxW * 0.38, screenY);
-          ctx.lineTo(screenX, screenY + boxH * 0.14);
-          ctx.closePath();
-          ctx.fill();
-        } else {
-          // Light Tactical Vehicle
-          ctx.fillRect(screenX - boxW * 0.32, screenY - boxH * 0.15, boxW * 0.64, boxH * 0.32);
-          ctx.fillRect(screenX - boxW * 0.15, screenY - boxH * 0.3, boxW * 0.32, boxH * 0.18);
-        }
-        ctx.restore();
-
-        // Render AI Detection Overlay if AI stream is ON and confidence >= threshold
-        const isLocked = lockedTargetId === tgt.id;
-        if (aiEnabled && tgt.confidence >= confidenceThreshold) {
-          const bx = screenX - boxW / 2;
-          const by = screenY - boxH / 2;
-          const cornerLen = 10;
-
-          const boxColor = isLocked
-            ? '#ef4444' // Locked target crimson
-            : sensorMode === 'IR' && irPalette === 'BLACK_HOT'
-            ? '#0284c7'
-            : '#06b6d4'; // Tactical cyan
-
-          ctx.strokeStyle = boxColor;
-          ctx.lineWidth = isLocked ? 2.2 : 1.5;
-
-          // Tactical corner brackets
-          ctx.beginPath();
-          // Top-left
-          ctx.moveTo(bx, by + cornerLen);
-          ctx.lineTo(bx, by);
-          ctx.lineTo(bx + cornerLen, by);
-          // Top-right
-          ctx.moveTo(bx + boxW - cornerLen, by);
-          ctx.lineTo(bx + boxW, by);
-          ctx.lineTo(bx + boxW, by + cornerLen);
-          // Bottom-right
-          ctx.moveTo(bx + boxW, by + boxH - cornerLen);
-          ctx.lineTo(bx + boxW, by + boxH);
-          ctx.lineTo(bx + boxW - cornerLen, by + boxH);
-          // Bottom-left
-          ctx.moveTo(bx + cornerLen, by + boxH);
-          ctx.lineTo(bx, by + boxH);
-          ctx.lineTo(bx, by + boxH - cornerLen);
-          ctx.stroke();
-
-          if (isLocked) {
-            // Dashed lock box + lead indicator
-            ctx.setLineDash([4, 3]);
-            ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
-            ctx.strokeRect(bx - 4, by - 4, boxW + 8, boxH + 8);
-            ctx.setLineDash([]);
-
-            // Line from crosshair to locked target
-            const cx = w / 2 + reticleOffset.x;
-            const cy = h / 2 + reticleOffset.y;
-            ctx.beginPath();
-            ctx.moveTo(cx, cy);
-            ctx.lineTo(screenX, screenY);
-            ctx.strokeStyle = 'rgba(245, 158, 11, 0.45)';
-            ctx.lineWidth = 1;
-            ctx.stroke();
-          }
-
-          // Label tag above bounding box
-          const labelText = `${isLocked ? '★ LOCKED ' : ''}${tgt.id} [${Math.round(
-            tgt.confidence * 100
-          )}%] ${tgt.range}m`;
-          ctx.font = '600 10px monospace';
-          const textMetrics = ctx.measureText(labelText);
-          const tagW = textMetrics.width + 8;
-          const tagH = 15;
-
-          ctx.fillStyle = isLocked ? 'rgba(185, 28, 28, 0.9)' : 'rgba(10, 12, 14, 0.82)';
-          ctx.fillRect(bx, by - tagH - 3, tagW, tagH);
-          ctx.fillStyle = isLocked ? '#ffffff' : '#22d3ee';
-          ctx.fillText(labelText, bx + 4, by - 7);
-        }
-      });
-
-      targetScreenCoordsRef.current = coordsSnapshot;
-
-      // 4. Ballistic Tracer Rounds Effect when Firing MMG
-      const cx = w / 2 + reticleOffset.x + shakeX;
-      const cy = h / 2 + reticleOffset.y + shakeY;
-
-      if (isFiring && ammoCount > 0) {
-        for (let i = 0; i < 3; i++) {
-          const progress = ((frameCount * 0.18 + i * 0.33) % 1);
-          const startX = w * 0.52;
-          const startY = h * 0.96;
-          const curX = startX + (cx - startX) * progress + (Math.random() - 0.5) * 6;
-          const curY = startY + (cy - startY) * progress + (Math.random() - 0.5) * 6;
-
-          ctx.beginPath();
-          ctx.moveTo(curX, curY);
-          ctx.lineTo(
-            curX - (cx - startX) * 0.12,
-            curY - (cy - startY) * 0.12
-          );
-          ctx.strokeStyle = i % 2 === 0 ? '#fbbf24' : '#ef4444';
-          ctx.lineWidth = 3 * (1 - progress * 0.6);
-          ctx.stroke();
-        }
-
-        // Muzzle flash glow at bottom
-        const flashGrad = ctx.createRadialGradient(w * 0.5, h, 5, w * 0.5, h, 140);
-        flashGrad.addColorStop(0, 'rgba(251, 191, 36, 0.45)');
-        flashGrad.addColorStop(1, 'rgba(251, 191, 36, 0)');
-        ctx.fillStyle = flashGrad;
-        ctx.fillRect(0, h - 140, w, 140);
-      }
-
-      // 5. Precision Calibrated Ballistic Crosshair Reticle
-      const reticleColor =
-        sensorMode === 'IR' && irPalette === 'BLACK_HOT'
-          ? '#dc2626'
-          : isFiring
-          ? '#ef4444'
-          : '#f59e0b';
-
-      ctx.strokeStyle = reticleColor;
-      ctx.fillStyle = reticleColor;
-      ctx.lineWidth = 1.5;
-
-      // Outer tactical ring
-      ctx.beginPath();
-      ctx.arc(cx, cy, 34, 0, Math.PI * 2);
-      ctx.strokeStyle =
-        sensorMode === 'IR' && irPalette === 'BLACK_HOT'
-          ? 'rgba(220, 38, 38, 0.45)'
-          : 'rgba(245, 158, 11, 0.45)';
-      ctx.stroke();
-
-      // Crosshair stadia lines with center gap
-      ctx.strokeStyle = reticleColor;
-      const gap = 8;
-      const len = 54;
-      ctx.beginPath();
-      ctx.moveTo(cx - len, cy);
-      ctx.lineTo(cx - gap, cy);
-      ctx.moveTo(cx + gap, cy);
-      ctx.lineTo(cx + len, cy);
-      ctx.moveTo(cx, cy - len);
-      ctx.lineTo(cx, cy - gap);
-      ctx.moveTo(cx, cy + gap);
-      ctx.lineTo(cx, cy + len);
-      ctx.stroke();
-
-      // Mil-dot ticks along horizontal & vertical axes
-      for (let m = -3; m <= 3; m++) {
-        if (m === 0) continue;
-        const offset = m * 14;
-        ctx.fillRect(cx + offset - 1, cy - 2.5, 2, 5);
-        ctx.fillRect(cx - 2.5, cy + offset - 1, 5, 2);
-      }
-
-      // Center aiming pip
-      ctx.beginPath();
-      ctx.arc(cx, cy, 2, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Subtle scanline overlay for authentic military sensor look
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
-      for (let sy = 0; sy < h; sy += 4) {
-        ctx.fillRect(0, sy, w, 1);
-      }
-
-      ctx.restore();
-      animationFrameId = requestAnimationFrame(render);
-    };
-
-    animationFrameId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [
-    sensorMode,
-    aiEnabled,
-    targets,
-    lockedTargetId,
-    panAngle,
-    tiltAngle,
-    reticleOffset,
-    irPalette,
-    confidenceThreshold,
-    isFiring,
-    ammoCount
-  ]);
-
-  // Handle clicking on a bounding box directly inside the camera feed
-  const handleCanvasClick = (e) => {
-    if (isReadOnly || !aiEnabled || !onSelectTarget) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-
-    // Check if click intersects any detected bounding box (with generous touch padding)
-    const pad = 12;
-    for (const box of targetScreenCoordsRef.current) {
-      if (
-        clickX >= box.x - pad &&
-        clickX <= box.x + box.w + pad &&
-        clickY >= box.y - pad &&
-        clickY <= box.y + box.h + pad
-      ) {
-        onSelectTarget(box.id === lockedTargetId ? null : box.id);
-        return;
-      }
-    }
-  };
-
-  return (
-    <div ref={containerRef} className="relative w-full h-full overflow-hidden bg-[#0A0C0E] select-none">
-      <canvas
-        ref={canvasRef}
-        onClick={handleCanvasClick}
-        className={`block w-full h-full ${
-          !isReadOnly && aiEnabled ? 'cursor-crosshair' : 'cursor-default'
-        }`}
-      />
-
-      {/* Top-Center Subtle Compass / Azimuth Tape */}
-      <div className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 flex items-center gap-3 px-3 py-1 rounded bg-black/55 backdrop-blur-md border border-slate-800/80 text-[11px] font-mono text-slate-300">
-        <span className="text-amber-400 font-semibold">{title}</span>
-        <span className="text-slate-600">|</span>
-        <span>
-          AZM: <strong className="text-cyan-400">{panAngle >= 0 ? `+${panAngle.toFixed(1)}` : panAngle.toFixed(1)}°</strong>
-        </span>
-        <span>
-          ELV: <strong className="text-cyan-400">{tiltAngle >= 0 ? `+${tiltAngle.toFixed(1)}` : tiltAngle.toFixed(1)}°</strong>
-        </span>
-        {(reticleOffset.x !== 0 || reticleOffset.y !== 0) && (
-          <span className="text-[10px] text-amber-400/90">
-            [CAL {reticleOffset.x > 0 ? `+${reticleOffset.x}` : reticleOffset.x},
-            {reticleOffset.y > 0 ? `+${reticleOffset.y}` : reticleOffset.y}]
-          </span>
-        )}
-      </div>
-    </div>
-  );
+const STICK_TICK_MS = 30;
+const STICK0 = {
+  speed: 1,
+  sensitivity: 1,
+  deadzone: 0.05,
+  pan_gain: 1.4,
+  tilt_gain: 1.1,
+  nudge: 1.5,
+  invert_pan: false,
+  invert_tilt: false
 };
+
+function stickAxis(v, deadzone, sensitivity) {
+  const mag = Math.abs(v);
+  const dz = Math.min(0.95, Math.max(0, deadzone || 0));
+  if (mag <= dz) return 0;
+  const span = (mag - dz) / (1 - dz);
+  const power = 1 / Math.max(0.2, sensitivity || 1);
+  return Math.sign(v) * Math.pow(Math.min(1, span), power);
+}
 
 /**
  * Translucent Virtual 2-Axis Pan/Tilt Servo Joystick Overlay
@@ -468,9 +61,13 @@ const ServoJoystickOverlay = ({
   pan,
   tilt,
   onMoveServo,
+  onGrab,
   panLimits = { min: -90, max: 90 },
   tiltLimits = { min: -25, max: 45 },
-  speedMultiplier = 1.0
+  stick = STICK0,
+  priority = false,
+  blocked = false,
+  compact = false
 }) => {
   const padRef = useRef(null);
   const [dragging, setDragging] = useState(false);
@@ -479,22 +76,24 @@ const ServoJoystickOverlay = ({
 
   // Continuous servo slew while joystick is held off-center
   useEffect(() => {
-    if (!dragging) return;
+    if (!dragging || blocked) return;
     const interval = setInterval(() => {
       const { vx, vy } = dragVectorRef.current;
-      if (Math.abs(vx) > 0.05 || Math.abs(vy) > 0.05) {
-        onMoveServo(vx * 1.4 * speedMultiplier, -vy * 1.1 * speedMultiplier);
-      }
-    }, 30);
+      const panIn = stick.invert_pan ? -vx : vx;
+      const tiltIn = stick.invert_tilt ? vy : -vy;
+      const dPan = stickAxis(panIn, stick.deadzone, stick.sensitivity) * stick.pan_gain * stick.speed;
+      const dTilt = stickAxis(tiltIn, stick.deadzone, stick.sensitivity) * stick.tilt_gain * stick.speed;
+      if (dPan !== 0 || dTilt !== 0) onMoveServo(dPan, dTilt);
+    }, STICK_TICK_MS);
     return () => clearInterval(interval);
-  }, [dragging, onMoveServo, speedMultiplier]);
+  }, [dragging, blocked, onMoveServo, stick]);
 
   const updateStickFromEvent = useCallback((clientX, clientY) => {
     if (!padRef.current) return;
     const rect = padRef.current.getBoundingClientRect();
     const centerX = rect.left + rect.width / 2;
     const centerY = rect.top + rect.height / 2;
-    const maxRadius = rect.width / 2 - 14;
+    const maxRadius = rect.width / 2 - (compact ? 10 : 14);
 
     let dx = clientX - centerX;
     let dy = clientY - centerY;
@@ -507,7 +106,7 @@ const ServoJoystickOverlay = ({
 
     setKnobPos({ x: dx, y: dy });
     dragVectorRef.current = { vx: dx / maxRadius, vy: dy / maxRadius };
-  }, []);
+  }, [compact]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -533,26 +132,44 @@ const ServoJoystickOverlay = ({
     };
   }, [dragging, updateStickFromEvent]);
 
+  const nudge = (dPan, dTilt) => {
+    if (blocked) return;
+    onGrab?.();
+    const step = stick.nudge || 1.5;
+    onMoveServo((stick.invert_pan ? -dPan : dPan) * step, (stick.invert_tilt ? -dTilt : dTilt) * step);
+  };
+
   const startDrag = (e) => {
+    if (blocked) return;
     e.preventDefault();
+    onGrab?.();
     setDragging(true);
     const point = e.touches ? e.touches[0] : e;
     updateStickFromEvent(point.clientX, point.clientY);
   };
 
+  const frame = compact ? 'w-[5.5rem] h-[5.5rem]' : 'w-28 h-28';
+  const pad = compact ? 'w-16 h-16' : 'w-20 h-20';
+  const knob = compact ? 'w-6 h-6' : 'w-7 h-7';
+
   return (
-    <div className="flex flex-col items-center gap-1.5 p-2.5 rounded-lg bg-black/55 backdrop-blur-md border border-slate-700/70 shadow-xl select-none">
-      <div className="w-full flex items-center justify-between text-[10px] font-mono text-slate-400 px-0.5">
+    <div className={`flex flex-col items-center gap-1.5 rounded-lg bg-black/55 backdrop-blur-md shadow-xl select-none ${compact ? 'p-2' : 'p-2.5'} ${priority ? 'border border-amber-400/80' : 'border border-slate-700/70'} ${blocked ? 'opacity-70' : ''}`}>
+      <div className="flex items-center justify-between gap-3 whitespace-nowrap text-[10px] font-mono text-slate-400 px-0.5">
         <span className="text-amber-400 font-semibold tracking-wider">{label}</span>
-        <span>SERVO</span>
+        <span className={priority ? 'text-amber-300 font-semibold' : ''}>
+          {blocked ? 'CMD' : priority ? 'PRIORITY' : 'SERVO'}
+        </span>
       </div>
+      {blocked && (
+        <span className="text-[9px] font-mono text-amber-300 tracking-wide">COMMANDER HAS THE STICK</span>
+      )}
 
       {/* Circular Drag Thumbstick + Directional Nudge Buttons */}
-      <div className="relative flex items-center justify-center w-28 h-28">
+      <div className={`relative flex items-center justify-center ${frame}`}>
         {/* Nudge Up */}
         <button
           type="button"
-          onClick={() => onMoveServo(0, 1.5)}
+          onClick={() => nudge(0, 1)}
           title="Tilt Up"
           className="absolute top-0 left-1/2 -translate-x-1/2 z-10 p-0.5 rounded bg-slate-800/80 hover:bg-amber-500/30 text-slate-300 hover:text-amber-300 border border-slate-700/80 transition"
         >
@@ -561,7 +178,7 @@ const ServoJoystickOverlay = ({
         {/* Nudge Down */}
         <button
           type="button"
-          onClick={() => onMoveServo(0, -1.5)}
+          onClick={() => nudge(0, -1)}
           title="Tilt Down"
           className="absolute bottom-0 left-1/2 -translate-x-1/2 z-10 p-0.5 rounded bg-slate-800/80 hover:bg-amber-500/30 text-slate-300 hover:text-amber-300 border border-slate-700/80 transition"
         >
@@ -570,7 +187,7 @@ const ServoJoystickOverlay = ({
         {/* Nudge Left */}
         <button
           type="button"
-          onClick={() => onMoveServo(-1.5, 0)}
+          onClick={() => nudge(-1, 0)}
           title="Pan Left"
           className="absolute left-0 top-1/2 -translate-y-1/2 z-10 p-0.5 rounded bg-slate-800/80 hover:bg-amber-500/30 text-slate-300 hover:text-amber-300 border border-slate-700/80 transition"
         >
@@ -579,7 +196,7 @@ const ServoJoystickOverlay = ({
         {/* Nudge Right */}
         <button
           type="button"
-          onClick={() => onMoveServo(1.5, 0)}
+          onClick={() => nudge(1, 0)}
           title="Pan Right"
           className="absolute right-0 top-1/2 -translate-y-1/2 z-10 p-0.5 rounded bg-slate-800/80 hover:bg-amber-500/30 text-slate-300 hover:text-amber-300 border border-slate-700/80 transition"
         >
@@ -591,7 +208,7 @@ const ServoJoystickOverlay = ({
           ref={padRef}
           onMouseDown={startDrag}
           onTouchStart={startDrag}
-          className="relative w-20 h-20 rounded-full bg-slate-900/90 border border-slate-600/80 shadow-inner flex items-center justify-center cursor-grab active:cursor-grabbing"
+          className={`relative ${pad} touch-none rounded-full bg-slate-900/90 border border-slate-600/80 shadow-inner flex items-center justify-center ${blocked ? 'cursor-not-allowed' : 'cursor-grab active:cursor-grabbing'}`}
         >
           {/* Crosshair guide lines inside pad */}
           <div className="absolute w-full h-[1px] bg-slate-700/50 pointer-events-none" />
@@ -602,7 +219,7 @@ const ServoJoystickOverlay = ({
             style={{
               transform: `translate(${knobPos.x}px, ${knobPos.y}px)`
             }}
-            className={`w-7 h-7 rounded-full border-2 flex items-center justify-center transition-colors ${
+            className={`${knob} rounded-full border-2 flex items-center justify-center transition-colors ${
               dragging
                 ? 'bg-amber-500/90 border-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.7)]'
                 : 'bg-slate-700/95 border-slate-400 hover:border-amber-400'
@@ -628,6 +245,631 @@ const ServoJoystickOverlay = ({
   );
 };
 
+const FEED_KINDS = [
+  { id: 'usb', label: 'USB' },
+  { id: 'file', label: 'VIDEO' },
+  { id: 'rtsp', label: 'RTSP' }
+];
+
+function sourceForKind(kind, current, cameras) {
+  if (kind === 'usb' && /^\d+$/.test(current)) return current;
+  if (kind === 'rtsp' && /^rtsps?:\/\//.test(current)) return current;
+  if (kind === 'file' && current && !/^rtsps?:\/\//.test(current) && !/^\d+$/.test(current)) return current;
+  if (kind === 'usb') return cameras[0]?.index || '0';
+  if (kind === 'file') return 'app/public/DJI_0342_h264.mp4';
+  return 'rtsp://';
+}
+
+function FeedSources({ station, accent, feeds, setFeeds, cameras, active, onRefresh, onSaved, onGimbal }) {
+  const draft = feeds?.[station];
+  const on = accent === 'amber'
+    ? 'bg-amber-500 text-black border-amber-300'
+    : 'bg-cyan-500 text-black border-cyan-300';
+  if (!draft) {
+    return <span className="font-mono text-[10px] text-slate-500">Waiting for feed config…</span>;
+  }
+  const setOne = (sensor, patch) => {
+    setFeeds((prev) => ({
+      ...prev,
+      [station]: { ...prev[station], [sensor]: { ...prev[station][sensor], ...patch } }
+    }));
+  };
+  return (
+    <div className="flex flex-col gap-2 font-mono text-xs">
+      <div className="flex items-center justify-between">
+        <span className="text-slate-300 font-semibold flex items-center gap-1.5">
+          <Camera className="w-3.5 h-3.5" />
+          VIDEO SOURCE
+        </span>
+        <button type="button" onClick={onRefresh} className="text-[10px] text-cyan-400 hover:underline">
+          REFRESH CAMERAS
+        </button>
+      </div>
+      {['eo', 'ir'].map((sensor) => {
+        const row = draft[sensor];
+        const live = active === sensor.toUpperCase();
+        return (
+          <div key={sensor} className="bg-slate-900/90 p-2 rounded border border-slate-800 flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] text-slate-400">{sensor.toUpperCase()} FEED</span>
+              {live && <span className="text-[9px] px-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">LIVE</span>}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {FEED_KINDS.map((kind) => (
+                <button
+                  key={kind.id}
+                  type="button"
+                  onClick={() => setOne(sensor, { kind: kind.id, source: sourceForKind(kind.id, row.source, cameras) })}
+                  className={`py-1 rounded text-[10px] font-bold border transition ${
+                    row.kind === kind.id ? on : 'bg-slate-950 text-slate-400 border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  {kind.label}
+                </button>
+              ))}
+            </div>
+            {row.kind === 'usb' ? (
+              <select
+                value={row.source}
+                onChange={(e) => setOne(sensor, { source: e.target.value })}
+                className="w-full bg-black border border-slate-700 rounded px-1.5 py-1 text-[11px] text-slate-200"
+              >
+                {cameras.map((cam) => (
+                  <option key={cam.index} value={cam.index}>
+                    {cam.index} · {cam.name}
+                  </option>
+                ))}
+                {!cameras.some((cam) => cam.index === String(row.source)) && (
+                  <option value={row.source}>{row.source}</option>
+                )}
+              </select>
+            ) : (
+              <input
+                value={row.source}
+                onChange={(e) => setOne(sensor, { source: e.target.value })}
+                placeholder={row.kind === 'rtsp' ? 'rtsp://host:554/stream' : 'app/public/clip.mp4'}
+                className="w-full bg-black border border-slate-700 rounded px-1.5 py-1 text-[11px] text-slate-200"
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                api.source(station, sensor.toUpperCase(), row.kind, row.source)
+                  .then(() => onSaved(`${station.toUpperCase()} ${sensor.toUpperCase()} → ${row.kind.toUpperCase()} ${row.source}`))
+                  .catch((err) => onSaved(err.message || 'SOURCE REJECTED'));
+              }}
+              className={`w-full py-1 rounded border text-[10px] font-semibold ${
+                accent === 'amber'
+                  ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-500/50'
+                  : 'bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border-cyan-500/50'
+              }`}
+            >
+              APPLY {sensor.toUpperCase()}
+            </button>
+            {row.kind === 'rtsp' && rtspHost(row.source) && (
+              <button
+                type="button"
+                onClick={() => onGimbal(station, sensor, row.source)}
+                className="w-full py-1 rounded border border-slate-600 bg-slate-950 text-[10px] font-semibold text-slate-200 hover:border-amber-400 hover:text-amber-300"
+              >
+                CONFIGURE GIMBAL
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const TRACK0 = {
+  pan_sign: -1,
+  tilt_sign: 1,
+  on_target_deg: 1,
+  pan: { kp: 2.51, ki: 0.13, kd: 0.1, deadband_deg: 0.28, max_dps: 116 },
+  tilt: { kp: 7.93, ki: 0.67, kd: 1.16, deadband_deg: 0.49, max_dps: 120 }
+};
+
+function TrackKnob({ label, value, min, max, step, tone, onChange, readout }) {
+  const shown = readout != null ? readout : (step >= 1 ? Number(value).toFixed(0) : Number(value).toFixed(2));
+  const color = tone === 'cyan' ? 'text-cyan-400' : 'text-amber-400';
+  const accent = tone === 'cyan' ? 'accent-cyan-400' : 'accent-amber-400';
+  return (
+    <label className="flex flex-col gap-1 bg-slate-900/90 p-2 rounded border border-slate-800">
+      <span className="flex justify-between text-[10px] text-slate-400">
+        <span>{label}</span>
+        <span className={`${color} font-bold`}>{shown}</span>
+      </span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(parseFloat(e.target.value))}
+        className={`w-full cursor-pointer ${accent}`}
+      />
+    </label>
+  );
+}
+
+function aimLine(on, aim) {
+  if (!on) return 'IDLE';
+  if (!aim) return 'NO LOCK';
+  if (aim.onTarget) return 'ON TARGET';
+  const pan = `${aim.pan >= 0 ? '+' : ''}${Number(aim.pan).toFixed(2)}`;
+  const tilt = `${aim.tilt >= 0 ? '+' : ''}${Number(aim.tilt).toFixed(2)}`;
+  return `ERR ${pan} / ${tilt}°`;
+}
+
+function holdLine(hold) {
+  if (!hold) return '';
+  if (hold.src === 'trk') return ` · VIT ${Number(hold.score).toFixed(2)}`;
+  return ' · YOLO';
+}
+
+function TrackPane({ track, onTrack, gunnerTrace, cmdTrace, gunnerAi, cmdAi, gunnerAim, cmdAim, gunnerHold, cmdHold, onTrace }) {
+  const setAxis = (axis, field, value) => {
+    onTrack({ ...track, [axis]: { ...track[axis], [field]: value } });
+  };
+  const knobs = (axis, tone, title) => (
+    <div className="flex flex-col gap-2">
+      <span className={`font-mono text-xs font-bold tracking-wider ${tone === 'cyan' ? 'text-cyan-400' : 'text-amber-400'}`}>
+        {title}
+      </span>
+      <TrackKnob label="KP  deg/s PER deg" tone={tone} min={0} max={10} step={0.01} value={track[axis].kp} onChange={(v) => setAxis(axis, 'kp', v)} />
+      <TrackKnob label="KI" tone={tone} min={0} max={3} step={0.01} value={track[axis].ki} onChange={(v) => setAxis(axis, 'ki', v)} />
+      <TrackKnob label="KD" tone={tone} min={0} max={2} step={0.01} value={track[axis].kd} onChange={(v) => setAxis(axis, 'kd', v)} />
+      <TrackKnob label="DEADBAND (°)" tone={tone} min={0} max={3} step={0.01} value={track[axis].deadband_deg} onChange={(v) => setAxis(axis, 'deadband_deg', v)} />
+      <TrackKnob label="MAX SPEED (°/s)" tone={tone} min={1} max={180} step={1} value={track[axis].max_dps} onChange={(v) => setAxis(axis, 'max_dps', v)} />
+    </div>
+  );
+  const arm = (station, on, aiOn, label, aim, held) => (
+    <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-black/40 border border-slate-800">
+      <div className="flex flex-col">
+        <span className="text-[11px] text-slate-200 font-bold">{label}</span>
+        <span className="text-[10px] text-slate-500">{aimLine(on, aim)}{holdLine(on ? held : null)}{aiOn ? '' : ' · TURN AI ON'}</span>
+      </div>
+      <button
+        type="button"
+        disabled={!aiOn}
+        onClick={() => onTrace(station, !on)}
+        className={`px-3 py-1 rounded text-xs font-bold disabled:opacity-40 ${
+          on ? 'bg-emerald-500 text-black' : 'bg-slate-800 text-slate-400 border border-slate-700'
+        }`}
+      >
+        {on ? 'ON' : 'OFF'}
+      </button>
+    </div>
+  );
+  return (
+    <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] flex flex-col gap-4 font-mono text-xs">
+      <div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-slate-200 font-semibold tracking-wider">AUTO TRACE GAINS</span>
+          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-cyan-300">VIT TRACK + PID</span>
+        </div>
+        <p className="text-[10px] text-slate-500 mt-1">
+          VitTrack follows the locked patch between YOLO frames and reports a confidence. YOLO reseeds the box when the two disagree, and a low score stops the slew. The pixel PID then drives that center to the crosshair. If pan runs away from the box, switch the pan direction. Touching that station&apos;s joystick turns auto trace off.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        {arm('gunner', gunnerTrace, gunnerAi, 'GUNNER AUTO TRACE', gunnerAim, gunnerHold)}
+        {arm('commander', cmdTrace, cmdAi, 'COMMANDER AUTO TRACE', cmdAim, cmdHold)}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => onTrack({ ...track, pan_sign: track.pan_sign > 0 ? -1 : 1 })}
+          className="px-3 py-1.5 rounded border border-slate-700 bg-slate-900 text-slate-200"
+        >
+          PAN {track.pan_sign > 0 ? 'TOWARD IMAGE RIGHT' : 'TOWARD IMAGE LEFT'}
+        </button>
+        <button
+          type="button"
+          onClick={() => onTrack({ ...track, tilt_sign: track.tilt_sign > 0 ? -1 : 1 })}
+          className="px-3 py-1.5 rounded border border-slate-700 bg-slate-900 text-slate-200"
+        >
+          TILT {track.tilt_sign > 0 ? 'TOWARD IMAGE UP' : 'TOWARD IMAGE DOWN'}
+        </button>
+      </div>
+      <div className="max-w-xl flex flex-col gap-1">
+        <TrackKnob
+          label="MIN CENTER ERROR (°)"
+          tone="cyan"
+          min={0}
+          max={5}
+          step={0.05}
+          value={track.on_target_deg ?? 1}
+          readout={`${Number(track.on_target_deg ?? 1).toFixed(2)}°`}
+          onChange={(v) => onTrack({ ...track, on_target_deg: v })}
+        />
+        <span className="text-[10px] text-slate-500">
+          Both axes stop when the detection center is within this many degrees of the crosshair.
+        </span>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        {knobs('pan', 'cyan', 'PAN AXIS')}
+        {knobs('tilt', 'amber', 'TILT AXIS')}
+      </div>
+    </section>
+  );
+}
+
+function StickPane({ sticks, onSticks }) {
+  const column = (station, tone, title) => {
+    const stick = { ...STICK0, ...sticks[station] };
+    const color = tone === 'cyan' ? 'text-cyan-400' : 'text-amber-400';
+    const set = (field, value) => {
+      onSticks({ ...sticks, [station]: { ...stick, [field]: value } });
+    };
+    const perSec = (gain) => Math.round((gain * stick.speed * 1000) / STICK_TICK_MS);
+    return (
+      <div className="flex flex-col gap-2">
+        <span className={`font-mono text-xs font-bold tracking-wider ${color}`}>{title}</span>
+        <TrackKnob
+          label="SLEW RATE"
+          tone={tone}
+          min={0.2}
+          max={3}
+          step={0.05}
+          value={stick.speed}
+          readout={`${Number(stick.speed).toFixed(2)}x`}
+          onChange={(v) => set('speed', v)}
+        />
+        <TrackKnob
+          label="SENSITIVITY"
+          tone={tone}
+          min={0.4}
+          max={2.5}
+          step={0.05}
+          value={stick.sensitivity}
+          onChange={(v) => set('sensitivity', v)}
+        />
+        <TrackKnob
+          label="DEADZONE"
+          tone={tone}
+          min={0}
+          max={0.35}
+          step={0.01}
+          value={stick.deadzone}
+          readout={`${Math.round(stick.deadzone * 100)}%`}
+          onChange={(v) => set('deadzone', v)}
+        />
+        <TrackKnob
+          label="PAN GAIN"
+          tone={tone}
+          min={0.2}
+          max={3}
+          step={0.05}
+          value={stick.pan_gain}
+          onChange={(v) => set('pan_gain', v)}
+        />
+        <TrackKnob
+          label="TILT GAIN"
+          tone={tone}
+          min={0.2}
+          max={3}
+          step={0.05}
+          value={stick.tilt_gain}
+          onChange={(v) => set('tilt_gain', v)}
+        />
+        <TrackKnob
+          label="NUDGE STEP (°)"
+          tone={tone}
+          min={0.2}
+          max={8}
+          step={0.1}
+          value={stick.nudge}
+          readout={`${Number(stick.nudge).toFixed(1)}°`}
+          onChange={(v) => set('nudge', v)}
+        />
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => set('invert_pan', !stick.invert_pan)}
+            className="flex-1 px-2 py-1.5 rounded border border-slate-700 bg-slate-900 text-slate-200"
+          >
+            PAN {stick.invert_pan ? 'REVERSED' : 'NORMAL'}
+          </button>
+          <button
+            type="button"
+            onClick={() => set('invert_tilt', !stick.invert_tilt)}
+            className="flex-1 px-2 py-1.5 rounded border border-slate-700 bg-slate-900 text-slate-200"
+          >
+            TILT {stick.invert_tilt ? 'REVERSED' : 'NORMAL'}
+          </button>
+        </div>
+        <span className="text-[10px] text-slate-500">
+          FULL STICK {perSec(stick.pan_gain)}°/s PAN · {perSec(stick.tilt_gain)}°/s TILT
+        </span>
+      </div>
+    );
+  };
+  return (
+    <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] flex flex-col gap-4 font-mono text-xs">
+      <div>
+        <span className="text-slate-200 font-semibold tracking-wider">JOYSTICK RESPONSE</span>
+        <p className="text-[10px] text-slate-500 mt-1">
+          Gunner and commander each have their own stick. Slew rate is the top speed at full deflection. Sensitivity 1.00 is linear; higher makes a small push move faster, lower stays finer near center. Deadzone ignores the middle of the stick. Arrow buttons step by the nudge size.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        {column('gunner', 'cyan', 'GUNNER STICK')}
+        {column('commander', 'amber', 'COMMANDER STICK')}
+      </div>
+    </section>
+  );
+}
+
+function rtspHost(source) {
+  try {
+    const host = new URL(source).hostname;
+    return host || '';
+  } catch {
+    return '';
+  }
+}
+
+function GimbalSlider({ label, readout, tone, min, max, step, value, disabled, onInput, onCommit, onDown, onUp, DownIcon, UpIcon }) {
+  const accent = tone === 'cyan' ? 'accent-cyan-400' : tone === 'amber' ? 'accent-amber-400' : 'accent-emerald-400';
+  const color = tone === 'cyan' ? 'text-cyan-400' : tone === 'amber' ? 'text-amber-400' : 'text-emerald-300';
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="flex items-baseline gap-2 text-[10px] min-w-0">
+        <span className="truncate text-slate-500">{label}</span>
+        <span className={`${color} font-bold shrink-0`}>{readout}</span>
+      </span>
+      <div className="flex items-center gap-1.5">
+        <button type="button" disabled={disabled} onClick={onDown} className="p-1 rounded bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-50">
+          <DownIcon className="w-3.5 h-3.5" />
+        </button>
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          disabled={disabled}
+          onChange={(e) => onInput(parseFloat(e.target.value))}
+          onPointerUp={onCommit}
+          onKeyUp={onCommit}
+          className={`flex-1 cursor-pointer disabled:opacity-50 ${accent}`}
+        />
+        <button type="button" disabled={disabled} onClick={onUp} className="p-1 rounded bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-50">
+          <UpIcon className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function GimbalView({ host, sensor, saved, onMoved, onFollow }) {
+  const sharedZoom = sensor === 'ir' ? saved?.zoomIr : saved?.zoom;
+  const [pan, setPan] = useState(saved?.pan || 0);
+  const [tilt, setTilt] = useState(saved?.tilt || 0);
+  const [zoom, setZoom] = useState(sharedZoom || 1);
+  const [follow, setFollow] = useState(!!saved?.follow);
+  const [busy, setBusy] = useState(false);
+  const [zoomBusy, setZoomBusy] = useState(false);
+  const [followBusy, setFollowBusy] = useState(false);
+  const editing = useRef(false);
+  const aim = useRef({ pan: saved?.pan || 0, tilt: saved?.tilt || 0 });
+  const zoomNow = useRef(sharedZoom || 1);
+  const sentZoom = useRef(sharedZoom || 1);
+  useEffect(() => {
+    if (editing.current || busy || zoomBusy) return;
+    const panNow = saved?.pan ?? 0;
+    const tiltNow = saved?.tilt ?? 0;
+    const zoomLevel = (sensor === 'ir' ? saved?.zoomIr : saved?.zoom) ?? 1;
+    aim.current = { pan: panNow, tilt: tiltNow };
+    zoomNow.current = zoomLevel;
+    sentZoom.current = zoomLevel;
+    setPan(panNow);
+    setTilt(tiltNow);
+    setZoom(zoomLevel);
+    setFollow(!!saved?.follow);
+  }, [saved?.pan, saved?.tilt, saved?.zoom, saved?.zoomIr, saved?.follow, saved?.rev, sensor, busy, zoomBusy]);
+  const limits = {
+    minPan: saved?.minPan ?? -90, maxPan: saved?.maxPan ?? 90,
+    minTilt: saved?.minTilt ?? -90, maxTilt: saved?.maxTilt ?? 10
+  };
+  const send = (nextPan, nextTilt, save) => {
+    editing.current = true;
+    setBusy(true);
+    api.gimbal(host, nextPan, nextTilt, save)
+      .then((data) => onMoved(host, nextPan, nextTilt, save, null, data.gimbal))
+      .catch((err) => onMoved(host, nextPan, nextTilt, false, err.message))
+      .finally(() => {
+        editing.current = false;
+        setBusy(false);
+      });
+  };
+  const showAim = (nextPan, nextTilt) => {
+    editing.current = true;
+    const panNow = +Math.min(limits.maxPan, Math.max(limits.minPan, nextPan)).toFixed(1);
+    const tiltNow = +Math.min(limits.maxTilt, Math.max(limits.minTilt, nextTilt)).toFixed(1);
+    aim.current = { pan: panNow, tilt: tiltNow };
+    setPan(panNow);
+    setTilt(tiltNow);
+  };
+  const step = (dPan, dTilt) => {
+    showAim(aim.current.pan + dPan * 5, aim.current.tilt + dTilt * 5);
+    send(aim.current.pan, aim.current.tilt, false);
+  };
+  const commitAim = () => send(aim.current.pan, aim.current.tilt, false);
+  const slideZoom = (level) => {
+    editing.current = true;
+    const next = Math.min(30, Math.max(1, Math.round(level * 2) / 2));
+    zoomNow.current = next;
+    setZoom(next);
+  };
+  const commitZoom = () => {
+    const next = zoomNow.current;
+    if (next === sentZoom.current) {
+      editing.current = false;
+      return;
+    }
+    setZoomBusy(true);
+    api.gimbalZoomTo(host, sensor, next)
+      .then((data) => {
+        const level = sensor === 'ir' ? data.gimbal?.zoomIr : data.gimbal?.zoom;
+        sentZoom.current = level ?? next;
+        onMoved(host, aim.current.pan, aim.current.tilt, false, null, data.gimbal);
+      })
+      .catch((err) => {
+        zoomNow.current = sentZoom.current;
+        setZoom(sentZoom.current);
+        onMoved(host, aim.current.pan, aim.current.tilt, false, err.message);
+      })
+      .finally(() => {
+        editing.current = false;
+        setZoomBusy(false);
+      });
+  };
+  const stepZoom = (dir) => {
+    slideZoom(zoomNow.current + dir * 0.5);
+    commitZoom();
+  };
+  const setMountFollow = (on) => {
+    setFollowBusy(true);
+    api.gimbalFollow(host, on)
+      .then((data) => {
+        setFollow(on);
+        onFollow(host, on, data.gimbal);
+      })
+      .catch((err) => onMoved(host, pan, tilt, false, err.message))
+      .finally(() => setFollowBusy(false));
+  };
+  return (
+    <div className="flex flex-col gap-1.5 font-mono text-xs">
+      <div className="grid grid-cols-3 gap-3">
+        <GimbalSlider
+          label="PAN"
+          readout={`${pan.toFixed(1)}°`}
+          tone="cyan"
+          min={limits.minPan}
+          max={limits.maxPan}
+          step={0.5}
+          value={pan}
+          disabled={busy || zoomBusy}
+          onInput={(value) => showAim(value, aim.current.tilt)}
+          onCommit={commitAim}
+          onDown={() => step(-1, 0)}
+          onUp={() => step(1, 0)}
+          DownIcon={ChevronLeft}
+          UpIcon={ChevronRight}
+        />
+        <GimbalSlider
+          label="TILT"
+          readout={`${tilt.toFixed(1)}°`}
+          tone="amber"
+          min={limits.minTilt}
+          max={limits.maxTilt}
+          step={0.5}
+          value={tilt}
+          disabled={busy || zoomBusy}
+          onInput={(value) => showAim(aim.current.pan, value)}
+          onCommit={commitAim}
+          onDown={() => step(0, -1)}
+          onUp={() => step(0, 1)}
+          DownIcon={ChevronDown}
+          UpIcon={ChevronUp}
+        />
+        <GimbalSlider
+          label="ZOOM"
+          readout={`${zoom.toFixed(1)}×`}
+          tone="green"
+          min={1}
+          max={30}
+          step={0.5}
+          value={zoom}
+          disabled={busy || zoomBusy}
+          onInput={slideZoom}
+          onCommit={commitZoom}
+          onDown={() => stepZoom(-1)}
+          onUp={() => stepZoom(1)}
+          DownIcon={Minus}
+          UpIcon={Plus}
+        />
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="text-[10px] text-slate-400 shrink-0">FOLLOW</span>
+        <div className="flex gap-1">
+          <button
+            type="button"
+            disabled={busy || zoomBusy || followBusy}
+            onClick={() => setMountFollow(true)}
+            className={`px-2 py-1 rounded text-[10px] font-bold disabled:opacity-50 ${
+              follow ? 'bg-emerald-500 text-black' : 'bg-slate-800 text-slate-400 border border-slate-700'
+            }`}
+          >
+            ENABLE
+          </button>
+          <button
+            type="button"
+            disabled={busy || zoomBusy || followBusy}
+            onClick={() => setMountFollow(false)}
+            className={`px-2 py-1 rounded text-[10px] font-bold disabled:opacity-50 ${
+              follow ? 'bg-slate-800 text-slate-400 border border-slate-700' : 'bg-amber-500 text-black'
+            }`}
+          >
+            DISABLE
+          </button>
+        </div>
+        <span className="text-[10px] text-slate-500 truncate">
+          {follow ? 'STAYS WITH THE MOUNT' : 'HOLDS ITS AIM'}
+        </span>
+        <button
+          type="button"
+          disabled={busy || zoomBusy}
+          onClick={() => send(pan, tilt, true)}
+          className="ml-auto px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[10px] font-semibold disabled:opacity-50"
+        >
+          SAVE
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function GimbalPopup({ view, gimbals, onClose, onMoved, onFollow }) {
+  const stored = (gimbals || []).find((row) => row.host === view.host) || {};
+  return (
+    <div className="fixed inset-0 z-50 bg-black" onClick={onClose}>
+      <div className="relative w-full h-full" onClick={(e) => e.stopPropagation()}>
+        <img
+          src={`/stream/${view.station}/raw/${view.sensor}`}
+          alt=""
+          className="absolute inset-0 w-full h-full object-contain bg-black"
+        />
+        <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+          <svg width="72" height="72" viewBox="0 0 100 100" aria-hidden="true">
+            <g stroke="#f8fafc" strokeWidth="2">
+              <line x1="8" y1="50" x2="38" y2="50" />
+              <line x1="62" y1="50" x2="92" y2="50" />
+              <line x1="50" y1="8" x2="50" y2="38" />
+              <line x1="50" y1="62" x2="50" y2="92" />
+            </g>
+            <circle cx="50" cy="50" r="1.4" fill="#f8fafc" />
+          </svg>
+        </div>
+        <div className="absolute top-0 inset-x-0 flex items-center justify-between gap-3 px-3 py-2 bg-gradient-to-b from-black/75 to-transparent">
+          <span className="font-mono text-xs font-bold text-amber-400 tracking-wider">
+            {view.station.toUpperCase()} {view.sensor.toUpperCase()} · {view.host}
+          </span>
+          <button type="button" onClick={onClose} className="font-mono text-[11px] text-slate-200 hover:text-white">
+            CLOSE
+          </button>
+        </div>
+        <div className="absolute bottom-0 inset-x-0 px-3 pb-3 pt-10 bg-gradient-to-t from-black/85 via-black/55 to-transparent">
+          <GimbalView host={view.host} sensor={view.sensor} saved={stored} onMoved={onMoved} onFollow={onFollow} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Main Fire Control & Turret HUD Application
  */
@@ -639,15 +881,22 @@ export default function App() {
   // ---------------- GUNNER STATION STATE ----------------
   const [gunnerSensor, setGunnerSensor] = useState('EO'); // 'EO' | 'IR'
   const [gunnerAiEnabled, setGunnerAiEnabled] = useState(true);
-  const [gunnerLockedTarget, setGunnerLockedTarget] = useState('TGT-01');
+  const [gunnerTrace, setGunnerTrace] = useState(false);
+  const [gunnerHold, setGunnerHold] = useState(null);
+  const [gunnerAim, setGunnerAim] = useState<{ pan: number; tilt: number; onTarget: boolean } | null>(null);
+  const [gunnerLockedTarget, setGunnerLockedTarget] = useState(null);
   const [gunnerServo, setGunnerServo] = useState({ pan: 0.0, tilt: 0.0 });
+  const [gunnerOverride, setGunnerOverride] = useState(false);
   const [gunnerCalOffset, setGunnerCalOffset] = useState({ x: 0, y: 0 });
   const [gunnerHardwareSwitchArmed, setGunnerHardwareSwitchArmed] = useState(false);
 
   // ---------------- COMMANDER MMG STATION STATE ----------------
-  const [cmdMmgSensor, setCmdMmgSensor] = useState('IR'); // 'EO' | 'IR'
+  const [cmdMmgSensor, setCmdMmgSensor] = useState('EO'); // 'EO' | 'IR'
   const [cmdMmgAiEnabled, setCmdMmgAiEnabled] = useState(true);
-  const [cmdMmgLockedTarget, setCmdMmgLockedTarget] = useState('TGT-02');
+  const [cmdTrace, setCmdTrace] = useState(false);
+  const [cmdHold, setCmdHold] = useState(null);
+  const [cmdAim, setCmdAim] = useState<{ pan: number; tilt: number; onTarget: boolean } | null>(null);
+  const [cmdMmgLockedTarget, setCmdMmgLockedTarget] = useState(null);
   const [cmdMmgServo, setCmdMmgServo] = useState({ pan: 0.0, tilt: 0.0 });
   const [cmdMmgCalOffset, setCmdMmgCalOffset] = useState({ x: 0, y: 0 });
 
@@ -658,9 +907,10 @@ export default function App() {
 
   // ---------------- CONFIGURATION & CALIBRATION STATE ----------------
   const [irPalette, setIrPalette] = useState('WHITE_HOT'); // 'WHITE_HOT' | 'BLACK_HOT' | 'IRONBOW'
-  const [aiConfidenceThreshold, setAiConfidenceThreshold] = useState(0.65);
-  const [servoSpeed, setServoSpeed] = useState(1.0);
-  const [servoDeadzone, setServoDeadzone] = useState(0.05);
+  const [aiConfidenceThreshold, setAiConfidenceThreshold] = useState(0.75);
+  const [track, setTrack] = useState(TRACK0);
+  const [sticks, setSticks] = useState({ gunner: { ...STICK0 }, commander: { ...STICK0 } });
+  const [configPane, setConfigPane] = useState('BORESIGHT');
   const [gunnerLimits, setGunnerLimits] = useState({ minPan: -120, maxPan: 120, minTilt: -20, maxTilt: 55 });
   const [cmdLimits, setCmdLimits] = useState({ minPan: -180, maxPan: 180, minTilt: -15, maxTilt: 65 });
 
@@ -671,158 +921,119 @@ export default function App() {
   });
   const [configToast, setConfigToast] = useState(null);
 
-  // Simulated Field Targets for Gunner & Commander Feeds
-  const [gunnerTargets] = useState([
-    {
-      id: 'TGT-01',
-      label: 'T-72 MBT',
-      type: 'ARMORED_APC',
-      baseX: -140,
-      baseY: 45,
-      patrolRadius: 95,
-      speed: 0.55,
-      phase: 0.4,
-      width: 78,
-      height: 44,
-      confidence: 0.94,
-      range: 1240
-    },
-    {
-      id: 'TGT-02',
-      label: 'RECON UAV',
-      type: 'UAV_DRONE',
-      baseX: 110,
-      baseY: -65,
-      patrolRadius: 130,
-      speed: 1.15,
-      phase: 1.8,
-      width: 54,
-      height: 32,
-      confidence: 0.88,
-      range: 860
-    },
-    {
-      id: 'TGT-03',
-      label: 'LTV-4X4',
-      type: 'LIGHT_VEHICLE',
-      baseX: 185,
-      baseY: 85,
-      patrolRadius: 75,
-      speed: 0.75,
-      phase: 3.1,
-      width: 66,
-      height: 38,
-      confidence: 0.76,
-      range: 1580
-    }
-  ]);
+  const [gunnerTargets, setGunnerTargets] = useState([]);
+  const [cmdMmgTargets, setCmdMmgTargets] = useState([]);
+  const [feeds, setFeeds] = useState(null);
+  const [gimbals, setGimbals] = useState(null);
+  const [gimbalView, setGimbalView] = useState(null);
+  const [cameras, setCameras] = useState([]);
+  const synced = useRef(false);
 
-  const [cmdMmgTargets] = useState([
-    {
-      id: 'TGT-01',
-      label: 'T-72 MBT',
-      type: 'ARMORED_APC',
-      baseX: -110,
-      baseY: 50,
-      patrolRadius: 85,
-      speed: 0.55,
-      phase: 0.4,
-      width: 74,
-      height: 42,
-      confidence: 0.91,
-      range: 1215
-    },
-    {
-      id: 'TGT-02',
-      label: 'RECON UAV',
-      type: 'UAV_DRONE',
-      baseX: 65,
-      baseY: -55,
-      patrolRadius: 115,
-      speed: 1.15,
-      phase: 1.8,
-      width: 56,
-      height: 34,
-      confidence: 0.95,
-      range: 840
-    },
-    {
-      id: 'TGT-04',
-      label: 'INFANTRY SQD',
-      type: 'LIGHT_VEHICLE',
-      baseX: -30,
-      baseY: 110,
-      patrolRadius: 60,
-      speed: 0.45,
-      phase: 2.4,
-      width: 58,
-      height: 34,
-      confidence: 0.72,
-      range: 620
-    }
-  ]);
-
-  // Servo Movement Handlers with Limit Clamping & E-Stop check
-  const moveGunnerServo = useCallback(
-    (dPan, dTilt) => {
-      if (eStopActive) return;
-      setGunnerServo((prev) => ({
-        pan: Math.max(gunnerLimits.minPan, Math.min(gunnerLimits.maxPan, +(prev.pan + dPan).toFixed(2))),
-        tilt: Math.max(gunnerLimits.minTilt, Math.min(gunnerLimits.maxTilt, +(prev.tilt + dTilt).toFixed(2)))
-      }));
-    },
-    [eStopActive, gunnerLimits]
-  );
-
-  const moveCmdMmgServo = useCallback(
-    (dPan, dTilt) => {
-      if (eStopActive) return;
-      setCmdMmgServo((prev) => ({
-        pan: Math.max(cmdLimits.minPan, Math.min(cmdLimits.maxPan, +(prev.pan + dPan).toFixed(2))),
-        tilt: Math.max(cmdLimits.minTilt, Math.min(cmdLimits.maxTilt, +(prev.tilt + dTilt).toFixed(2)))
-      }));
-    },
-    [eStopActive, cmdLimits]
-  );
-
-  // Decrement MMG ammunition while firing button is held
   useEffect(() => {
-    if (!isFiringMmg || !weaponSafetyUnlocked || eStopActive) {
-      setIsFiringMmg(false);
-      return;
-    }
-    const fireTimer = setInterval(() => {
-      setMmgAmmoCount((prev) => {
-        if (prev <= 1) {
-          setIsFiringMmg(false);
-          return 0;
+    let stop = false;
+    const tick = () => {
+      api.state().then((s) => {
+        if (stop || !s?.gunner) return;
+        setEStopActive(s.estop);
+        setWeaponSafetyUnlocked(s.safety);
+        setIsFiringMmg(s.fire);
+        setMmgAmmoCount(s.ammo);
+        setGunnerServo(s.gunner.angle);
+        setCmdMmgServo(s.commander.angle);
+        setGunnerTargets(s.gunner.boxes || []);
+        setCmdMmgTargets(s.commander.boxes || []);
+        setGunnerLockedTarget(s.gunner.lock);
+        setCmdMmgLockedTarget(s.commander.lock);
+        setGunnerAiEnabled(s.gunner.ai);
+        setCmdMmgAiEnabled(s.commander.ai);
+        setGunnerTrace(!!s.gunner.trace);
+        setCmdTrace(!!s.commander.trace);
+        setGunnerHold(s.gunner.hold || null);
+        setCmdHold(s.commander.hold || null);
+        setGunnerAim(s.gunner.aim || null);
+        setCmdAim(s.commander.aim || null);
+        setGunnerSensor(s.gunner.sensor);
+        setGunnerOverride(!!s.gunner.override);
+        setCmdMmgSensor(s.commander.sensor);
+        if (s.feeds) setFeeds((prev) => prev || s.feeds);
+        if (s.gimbals) setGimbals((prev) => {
+          if (!prev) return s.gimbals;
+          return s.gimbals.map((row) => {
+            const old = prev.find((item) => item.host === row.host);
+            return old && (old.rev || 0) > (row.rev || 0) ? old : row;
+          });
+        });
+        if (!synced.current && s.limits) {
+          synced.current = true;
+          setGunnerLimits(s.limits.gunner);
+          setCmdLimits(s.limits.commander);
+          setAiConfidenceThreshold(s.conf);
+          if (s.track) {
+            setTrack({
+              ...TRACK0,
+              ...s.track,
+              on_target_deg: s.track.on_target_deg ?? TRACK0.on_target_deg,
+              pan: { ...TRACK0.pan, ...(s.track.pan || {}) },
+              tilt: { ...TRACK0.tilt, ...(s.track.tilt || {}) }
+            });
+          }
+          if (s.sticks) {
+            setSticks({
+              gunner: { ...STICK0, ...s.sticks.gunner },
+              commander: { ...STICK0, ...s.sticks.commander }
+            });
+          }
         }
-        return prev - 1;
-      });
-    }, 85); // ~700 RPM cyclic rate simulation
-    return () => clearInterval(fireTimer);
-  }, [isFiringMmg, weaponSafetyUnlocked, eStopActive]);
+      }).catch(() => {});
+    };
+    tick();
+    const id = setInterval(tick, 200);
+    return () => { stop = true; clearInterval(id); };
+  }, []);
 
-  // Re-lock safety automatically if E-Stop is engaged
+  const refreshCameras = useCallback(() => {
+    api.cameras().then((c) => setCameras(c.cameras || [])).catch(() => {});
+  }, []);
+
+  useEffect(() => { refreshCameras(); }, [refreshCameras]);
+
   useEffect(() => {
-    if (eStopActive) {
-      setWeaponSafetyUnlocked(false);
-      setIsFiringMmg(false);
-    }
-  }, [eStopActive]);
+    if (synced.current) api.limits('gunner', gunnerLimits);
+  }, [gunnerLimits]);
 
-  // Automated Zeroing / Servo Homing Sequence
+  useEffect(() => {
+    if (synced.current) api.limits('commander', cmdLimits);
+  }, [cmdLimits]);
+
+  const moveGunnerServo = useCallback((dPan, dTilt) => { api.nudge('gunner', dPan, dTilt, 'gunner'); }, []);
+  const moveGunnerFromCommander = useCallback((dPan, dTilt) => { api.nudge('gunner', dPan, dTilt, 'commander'); }, []);
+  const moveCmdMmgServo = useCallback((dPan, dTilt) => { api.nudge('commander', dPan, dTilt, 'commander'); }, []);
+  const armTrace = useCallback((station, on) => {
+    if (station === 'gunner') setGunnerTrace(on);
+    else setCmdTrace(on);
+    api.trace(station, on);
+  }, []);
+  const saveTrack = useCallback((next) => {
+    setTrack(next);
+    api.track(next);
+  }, []);
+  const saveSticks = useCallback((next) => {
+    setSticks(next);
+    api.sticks(next);
+  }, []);
+
   const triggerAutoZero = (station) => {
     if (eStopActive) {
       setConfigToast('CANNOT ZERO: MASTER E-STOP ENGAGED');
       setTimeout(() => setConfigToast(null), 2600);
       return;
     }
+    const which = station === 'GUNNER' ? 'gunner' : station === 'COMMANDER' ? 'commander' : 'ALL';
+    api.zero(which);
 
     if (station === 'GUNNER' || station === 'ALL') {
       setZeroingStatus((prev) => ({ ...prev, gunner: 'HOMING' }));
       setTimeout(() => {
-        setGunnerServo({ pan: 0.0, tilt: 0.0 });
         setZeroingStatus((prev) => ({ ...prev, gunner: 'COMPLETE' }));
         setTimeout(() => setZeroingStatus((prev) => ({ ...prev, gunner: 'IDLE' })), 2500);
       }, 900);
@@ -831,7 +1042,6 @@ export default function App() {
     if (station === 'COMMANDER' || station === 'ALL') {
       setZeroingStatus((prev) => ({ ...prev, commander: 'HOMING' }));
       setTimeout(() => {
-        setCmdMmgServo({ pan: 0.0, tilt: 0.0 });
         setZeroingStatus((prev) => ({ ...prev, commander: 'COMPLETE' }));
         setTimeout(() => setZeroingStatus((prev) => ({ ...prev, commander: 'IDLE' })), 2500);
       }, 1100);
@@ -847,11 +1057,40 @@ export default function App() {
 
   const activeGunnerTargetObj = gunnerTargets.find((t) => t.id === gunnerLockedTarget);
   const activeCmdTargetObj = cmdMmgTargets.find((t) => t.id === cmdMmgLockedTarget);
+  const noteSource = (msg) => {
+    setConfigToast(msg);
+    setTimeout(() => setConfigToast(null), 2600);
+  };
+  const openGimbal = (station, sensor, source) => {
+    const host = rtspHost(source);
+    if (!host) return;
+    setGimbalView({ station, sensor, host });
+  };
+  const keepGimbal = (host, row) => {
+    if (!row) return;
+    setGimbals((prev) => {
+      const list = prev || [];
+      if (!list.some((item) => item.host === host)) return [...list, row];
+      return list.map((item) => (item.host === host ? { ...item, ...row } : item));
+    });
+  };
+  const noteGimbal = (host, pan, tilt, save, error, row) => {
+    if (error) {
+      noteSource(error);
+      return;
+    }
+    keepGimbal(host, row);
+    if (save) noteSource(`SAVED ${host} VIEW  PAN ${pan.toFixed(1)}°  TILT ${tilt.toFixed(1)}°`);
+  };
+  const noteFollow = (host, on, row) => {
+    keepGimbal(host, row);
+    noteSource(on ? `MOUNT FOLLOW ON  ${host}` : `MOUNT FOLLOW OFF  ${host}`);
+  };
 
   return (
-    <div className="w-screen h-screen overflow-hidden flex flex-col bg-[#0A0C0E] text-slate-100 font-sans select-none">
+    <div className="w-full h-full min-h-0 min-w-0 overflow-hidden flex flex-col bg-[#0A0C0E] text-slate-100 font-sans select-none">
       {/* ==================== SLIM TOP NAVIGATION BAR (44px) ==================== */}
-      <header className="h-[44px] shrink-0 px-3 bg-[#0D1014] border-b border-[#1E242B] flex items-center justify-between z-30">
+      <header className="h-[44px] shrink-0 min-w-0 px-2 lg:px-3 bg-[#0D1014] border-b border-[#1E242B] flex items-center justify-between gap-2 z-30 overflow-hidden">
         {/* Left: System Status Telemetry */}
         <div className="flex items-center gap-3 text-[11px] font-mono">
           <div className="flex items-center gap-1.5">
@@ -864,8 +1103,8 @@ export default function App() {
               FCS-CORE // {eStopActive ? <span className="text-red-400">HALTED</span> : <span className="text-emerald-400">ACTIVE</span>}
             </span>
           </div>
-          <span className="hidden md:inline text-slate-600">|</span>
-          <span className="hidden md:inline text-slate-400">
+          <span className="hidden lg:inline text-slate-600">|</span>
+          <span className="hidden lg:inline text-slate-400">
             BUS: <strong className="text-cyan-400">28.4V</strong>
           </span>
           <span className="hidden lg:inline text-slate-400">
@@ -874,7 +1113,7 @@ export default function App() {
         </div>
 
         {/* Center: 3 Primary Navigation Tabs */}
-        <nav className="flex items-center gap-1 bg-[#13171D] p-1 rounded border border-[#1E242B]">
+        <nav className="flex items-center gap-1 min-w-0 bg-[#13171D] p-1 rounded border border-[#1E242B]">
           {[
             { id: 'COMMANDER', label: 'COMMANDER', icon: Shield },
             { id: 'GUNNER', label: 'GUNNER', icon: Crosshair },
@@ -887,7 +1126,7 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`flex items-center gap-1.5 px-3 py-1 rounded text-xs font-mono font-semibold tracking-wider transition-all ${
+                className={`flex items-center gap-1.5 px-2 lg:px-3 py-1 rounded text-xs font-mono font-semibold tracking-wider transition-all ${
                   isActive
                     ? 'bg-amber-500 text-black shadow-[0_0_12px_rgba(245,158,11,0.4)]'
                     : 'text-slate-400 hover:text-slate-100 hover:bg-slate-800/70'
@@ -904,7 +1143,7 @@ export default function App() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setEStopActive((prev) => !prev)}
+            onClick={() => { const next = !eStopActive; setEStopActive(next); api.estop(next); }}
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono font-bold border transition ${
               eStopActive
                 ? 'bg-red-600 text-white border-red-400 shadow-[0_0_15px_rgba(239,68,68,0.65)]'
@@ -912,32 +1151,30 @@ export default function App() {
             }`}
           >
             <AlertTriangle className="w-3.5 h-3.5" />
-            <span>{eStopActive ? 'E-STOP ENGAGED (RESET)' : 'SYS SAFE // E-STOP'}</span>
+            <span className="hidden lg:inline">{eStopActive ? 'E-STOP ENGAGED (RESET)' : 'SYS SAFE // E-STOP'}</span>
+            <span className="lg:hidden">{eStopActive ? 'RESET' : 'E-STOP'}</span>
           </button>
         </div>
       </header>
 
       {/* ==================== MAIN CONTENT VIEWPORT (95%+ AREA) ==================== */}
-      <main className="relative flex-1 w-full h-[calc(100vh-44px)] overflow-hidden">
+      <main className="relative flex-1 w-full min-h-0 min-w-0 overflow-hidden">
         {/* =====================================================================
             TAB 1: GUNNER VIEW (FULL-BLEED MAXIMIZED CAMERA VIEWPORT)
            ===================================================================== */}
         {activeTab === 'GUNNER' && (
-          <div className="relative w-full h-full">
+          <div className="relative w-full h-full min-h-0 min-w-0">
             {/* Full-Viewport Primary Gunner Camera Feed */}
             <TacticalCameraFeed
-              stationId="GUNNER"
               title="GUNNER PRIMARY OPTICS"
-              sensorMode={gunnerSensor}
-              aiEnabled={gunnerAiEnabled}
+              streamUrl="/stream/gunner"
               targets={gunnerTargets}
               lockedTargetId={gunnerLockedTarget}
-              onSelectTarget={setGunnerLockedTarget}
+              onSelectTarget={(id) => api.lock('gunner', id)}
+              onPick={(x, y) => api.pick('gunner', x, y)}
               panAngle={gunnerServo.pan}
               tiltAngle={gunnerServo.tilt}
               reticleOffset={gunnerCalOffset}
-              irPalette={irPalette}
-              confidenceThreshold={aiConfidenceThreshold}
             />
 
             {/* Top-Left Floating HUD Pill: EO / IR Sensor Mode Switcher */}
@@ -946,7 +1183,7 @@ export default function App() {
                 <span className="px-2 text-[10px] font-mono text-slate-400">OPTICS:</span>
                 <button
                   type="button"
-                  onClick={() => setGunnerSensor('EO')}
+                  onClick={() => api.sensor('gunner', 'EO')}
                   className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
                     gunnerSensor === 'EO'
                       ? 'bg-cyan-500 text-black shadow-[0_0_10px_rgba(6,182,212,0.5)]'
@@ -958,7 +1195,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setGunnerSensor('IR')}
+                  onClick={() => api.sensor('gunner', 'IR')}
                   className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
                     gunnerSensor === 'IR'
                       ? 'bg-amber-500 text-black shadow-[0_0_10px_rgba(245,158,11,0.5)]'
@@ -976,11 +1213,11 @@ export default function App() {
                   <div className="flex items-center justify-between text-red-400 font-bold mb-1">
                     <span className="flex items-center gap-1.5">
                       <Target className="w-3.5 h-3.5 animate-pulse" />
-                      LOCKED: {activeGunnerTargetObj.id}
+                      {gunnerTrace ? (gunnerAim?.onTarget ? 'ON TARGET' : 'TRACING') : 'LOCKED'}: {activeGunnerTargetObj.id}
                     </span>
                     <button
                       type="button"
-                      onClick={() => setGunnerLockedTarget(null)}
+                      onClick={() => api.lock('gunner', null)}
                       className="text-[10px] px-1.5 py-0.5 rounded bg-red-950/80 text-red-300 hover:bg-red-800"
                     >
                       DROP
@@ -989,8 +1226,6 @@ export default function App() {
                   <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-slate-300">
                     <span className="text-slate-500">CLASS:</span>
                     <span className="text-right font-semibold">{activeGunnerTargetObj.label}</span>
-                    <span className="text-slate-500">RANGE:</span>
-                    <span className="text-right text-amber-400">{activeGunnerTargetObj.range} m</span>
                     <span className="text-slate-500">CONF:</span>
                     <span className="text-right text-cyan-400">
                       {Math.round(activeGunnerTargetObj.confidence * 100)}%
@@ -1007,7 +1242,7 @@ export default function App() {
                 <span className="text-[11px] font-mono text-slate-300">AI DETECTION STREAM:</span>
                 <button
                   type="button"
-                  onClick={() => setGunnerAiEnabled((prev) => !prev)}
+                  onClick={() => api.ai('gunner', !gunnerAiEnabled)}
                   className={`px-2.5 py-0.5 rounded text-xs font-mono font-bold transition ${
                     gunnerAiEnabled
                       ? 'bg-emerald-500 text-black shadow-[0_0_10px_rgba(16,185,129,0.5)]'
@@ -1017,21 +1252,42 @@ export default function App() {
                   {gunnerAiEnabled ? 'ON' : 'OFF'}
                 </button>
               </div>
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/60 backdrop-blur-md border border-slate-700/80 shadow-lg">
+                <Crosshair className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="text-[11px] font-mono text-slate-300">AUTO TRACE:</span>
+                <button
+                  type="button"
+                  disabled={!gunnerAiEnabled || gunnerOverride}
+                  onClick={() => armTrace('gunner', !gunnerTrace)}
+                  className={`px-2.5 py-0.5 rounded text-xs font-mono font-bold transition disabled:opacity-40 ${
+                    gunnerTrace
+                      ? 'bg-emerald-500 text-black shadow-[0_0_10px_rgba(16,185,129,0.5)]'
+                      : 'bg-slate-800 text-slate-400 border border-slate-700'
+                  }`}
+                >
+                  {gunnerOverride ? 'CMD' : gunnerTrace ? (gunnerHold?.src === 'trk' ? 'ON · VIT' : 'ON · YOLO') : 'OFF'}
+                </button>
+              </div>
 
               {/* Compact Target Selection List (Click target on video OR pick from list) */}
-              {gunnerAiEnabled && (
+              {(gunnerAiEnabled || gunnerTargets.some((t) => t.id === 'C1')) && (
                 <div className="flex flex-col gap-1 p-2 rounded-lg bg-black/55 backdrop-blur-md border border-slate-700/70 font-mono text-[11px] min-w-[205px]">
                   <div className="text-[10px] text-slate-400 flex items-center justify-between px-1">
                     <span>DETECTED TARGETS</span>
                     <span className="text-cyan-400">{gunnerTargets.length} ACT</span>
                   </div>
+                  {gunnerTrace && (
+                    <span className="text-[9px] text-emerald-400 px-1">
+                      {gunnerLockedTarget ? 'SLEWING SELECTED TARGET TO CENTER' : 'SELECT A TARGET TO TRACE'}
+                    </span>
+                  )}
                   {gunnerTargets.map((t) => {
                     const selected = gunnerLockedTarget === t.id;
                     return (
                       <button
                         key={t.id}
                         type="button"
-                        onClick={() => setGunnerLockedTarget(selected ? null : t.id)}
+                        onClick={() => (t.id === 'C1' ? api.pick('gunner') : api.lock('gunner', selected ? null : t.id))}
                         className={`flex items-center justify-between px-2 py-1 rounded text-left transition ${
                           selected
                             ? 'bg-red-500/25 border border-red-500/80 text-white'
@@ -1042,7 +1298,7 @@ export default function App() {
                           {selected ? '◉ ' : '○ '}
                           {t.id} · {t.label}
                         </span>
-                        <span className="text-[10px] text-amber-400">{t.range}m</span>
+                        <span className="text-[10px] text-amber-400">{Math.round(t.confidence * 100)}%</span>
                       </button>
                     );
                   })}
@@ -1093,9 +1349,11 @@ export default function App() {
                 pan={gunnerServo.pan}
                 tilt={gunnerServo.tilt}
                 onMoveServo={moveGunnerServo}
+                onGrab={() => { if (gunnerTrace) armTrace('gunner', false); }}
                 panLimits={{ min: gunnerLimits.minPan, max: gunnerLimits.maxPan }}
                 tiltLimits={{ min: gunnerLimits.minTilt, max: gunnerLimits.maxTilt }}
-                speedMultiplier={servoSpeed}
+                stick={sticks.gunner}
+                blocked={gunnerOverride}
               />
             </div>
           </div>
@@ -1105,100 +1363,128 @@ export default function App() {
             TAB 2: COMMANDER VIEW (50% / 50% SPLIT SCREEN + FIRE INTERLOCK)
            ===================================================================== */}
         {activeTab === 'COMMANDER' && (
-          <div className="relative w-full h-full grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[#1E242B]">
-            {/* ---------------- LEFT PANE (50%): GUNNER MIRROR FEED ---------------- */}
-            <div className="relative w-full h-full overflow-hidden">
+          <div className="relative w-full h-full min-h-0 min-w-0 grid grid-rows-2 lg:grid-rows-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[#1E242B]">
+            {/* ---------------- LEFT PANE (50%): GUNNER FEED + PRIORITY STICK ---------------- */}
+            <div className="relative w-full h-full min-h-0 min-w-0 overflow-hidden">
               <TacticalCameraFeed
-                stationId="GUNNER_MIRROR"
-                title={`GUNNER FEED MIRROR [${gunnerSensor}]`}
-                sensorMode={gunnerSensor}
-                aiEnabled={gunnerAiEnabled}
+                title={`GUNNER FEED [${gunnerSensor}]`}
+                streamUrl="/stream/gunner"
                 targets={gunnerTargets}
                 lockedTargetId={gunnerLockedTarget}
                 panAngle={gunnerServo.pan}
                 tiltAngle={gunnerServo.tilt}
                 reticleOffset={gunnerCalOffset}
-                irPalette={irPalette}
-                confidenceThreshold={aiConfidenceThreshold}
-                isReadOnly={true}
+                isReadOnly
               />
 
-              {/* Top-Left Read-Only Sync Badge */}
-              <div className="absolute top-3 left-3 z-20 flex flex-col gap-1.5 pointer-events-none">
-                <div className="flex items-center gap-2 px-2.5 py-1 rounded bg-black/60 backdrop-blur-md border border-slate-700/80 font-mono text-[11px]">
-                  <Radio className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
+              <div className="absolute top-3 left-3 z-20 flex flex-col gap-1.5">
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-black/60 backdrop-blur-md border border-slate-700/80 shadow-lg">
+                  <span className="px-2 text-[10px] font-mono text-slate-400">OPTICS:</span>
+                  <button
+                    type="button"
+                    onClick={() => api.sensor('gunner', 'EO')}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
+                      gunnerSensor === 'EO'
+                        ? 'bg-cyan-500 text-black shadow-[0_0_10px_rgba(6,182,212,0.5)]'
+                        : 'text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>EO</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => api.sensor('gunner', 'IR')}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
+                      gunnerSensor === 'IR'
+                        ? 'bg-amber-500 text-black shadow-[0_0_10px_rgba(245,158,11,0.5)]'
+                        : 'text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>IR</span>
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 px-2.5 py-1 rounded bg-black/60 backdrop-blur-md border border-slate-700/80 font-mono text-[11px] w-fit">
+                  <Radio className={`w-3.5 h-3.5 ${gunnerOverride ? 'text-amber-400' : 'text-cyan-400'} animate-pulse`} />
                   <span className="text-slate-200 font-semibold">GUNNER SYNC</span>
-                  <span className="px-1.5 py-0.2 rounded bg-cyan-950 text-cyan-300 border border-cyan-700/60 text-[10px]">
-                    {gunnerSensor}
-                  </span>
                   <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 text-[10px]">
-                    AI:{gunnerAiEnabled ? 'ON' : 'OFF'}
+                    AI:{gunnerAiEnabled ? 'ON' : 'OFF'} · {gunnerOverride ? 'CMD OWNS STICK' : 'GUNNER STICK READY'}
                   </span>
                 </div>
-
                 {gunnerAiEnabled && activeGunnerTargetObj && (
-                  <div className="px-2.5 py-1 rounded bg-black/60 backdrop-blur-md border border-red-500/50 font-mono text-[11px] text-red-300">
-                    GUNNER LOCK: <strong>{activeGunnerTargetObj.id}</strong> ({activeGunnerTargetObj.range}m)
+                  <div className="px-2.5 py-1 rounded bg-black/60 backdrop-blur-md border border-red-500/50 font-mono text-[11px] text-red-300 w-fit">
+                    GUNNER LOCK: <strong>{activeGunnerTargetObj.id}</strong> ({Math.round(activeGunnerTargetObj.confidence * 100)}%)
                   </div>
                 )}
               </div>
 
-              {/* Bottom-Left Gunner Status Summary */}
-              <div className="absolute bottom-3 left-3 z-20 px-2.5 py-1 rounded bg-black/55 backdrop-blur-md border border-slate-800 font-mono text-[10px] text-slate-400 pointer-events-none">
-                SLAVED VIDEO STREAM · READ-ONLY TELEMETRY
+              <div className="absolute bottom-3 left-3 z-20">
+                <ServoJoystickOverlay
+                  label="GUNNER GIMBAL"
+                  priority
+                  pan={gunnerServo.pan}
+                  tilt={gunnerServo.tilt}
+                  onMoveServo={moveGunnerFromCommander}
+                  onGrab={() => { if (gunnerTrace) armTrace('gunner', false); }}
+                  panLimits={{ min: gunnerLimits.minPan, max: gunnerLimits.maxPan }}
+                  tiltLimits={{ min: gunnerLimits.minTilt, max: gunnerLimits.maxTilt }}
+                  stick={sticks.commander}
+                />
               </div>
             </div>
 
             {/* ---------------- RIGHT PANE (50%): COMMANDER MMG FEED ---------------- */}
-            <div className="relative w-full h-full overflow-hidden">
+            <div className="relative w-full h-full min-h-0 min-w-0 overflow-hidden">
               <TacticalCameraFeed
-                stationId="COMMANDER_MMG"
                 title={`COMMANDER MMG [${cmdMmgSensor}]`}
-                sensorMode={cmdMmgSensor}
-                aiEnabled={cmdMmgAiEnabled}
+                streamUrl="/stream/commander"
                 targets={cmdMmgTargets}
                 lockedTargetId={cmdMmgLockedTarget}
-                onSelectTarget={setCmdMmgLockedTarget}
+                onSelectTarget={(id) => api.lock('commander', id)}
+                onPick={(x, y) => api.pick('commander', x, y)}
                 panAngle={cmdMmgServo.pan}
                 tiltAngle={cmdMmgServo.tilt}
                 reticleOffset={cmdMmgCalOffset}
-                irPalette={irPalette}
-                confidenceThreshold={aiConfidenceThreshold}
                 isFiring={isFiringMmg}
-                ammoCount={mmgAmmoCount}
               />
 
-              {/* Top-Left MMG Sensor Toggle (EO / IR) & Locked Target Readout */}
               <div className="absolute top-3 left-3 z-20 flex flex-col gap-1.5">
-                <div className="flex items-center gap-1 p-1 rounded bg-black/60 backdrop-blur-md border border-slate-700/80">
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-black/60 backdrop-blur-md border border-slate-700/80 shadow-lg">
+                  <span className="px-2 text-[10px] font-mono text-slate-400">OPTICS:</span>
                   <button
                     type="button"
-                    onClick={() => setCmdMmgSensor('EO')}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition ${
-                      cmdMmgSensor === 'EO' ? 'bg-cyan-500 text-black' : 'text-slate-300 hover:bg-slate-800'
+                    onClick={() => api.sensor('commander', 'EO')}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
+                      cmdMmgSensor === 'EO'
+                        ? 'bg-cyan-500 text-black shadow-[0_0_10px_rgba(6,182,212,0.5)]'
+                        : 'text-slate-300 hover:bg-slate-800'
                     }`}
                   >
-                    EO
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>EO</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCmdMmgSensor('IR')}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold transition ${
-                      cmdMmgSensor === 'IR' ? 'bg-amber-500 text-black' : 'text-slate-300 hover:bg-slate-800'
+                    onClick={() => api.sensor('commander', 'IR')}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
+                      cmdMmgSensor === 'IR'
+                        ? 'bg-amber-500 text-black shadow-[0_0_10px_rgba(245,158,11,0.5)]'
+                        : 'text-slate-300 hover:bg-slate-800'
                     }`}
                   >
-                    IR
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>IR</span>
                   </button>
                 </div>
-
                 {cmdMmgAiEnabled && activeCmdTargetObj && (
-                  <div className="px-2.5 py-1 rounded bg-black/65 backdrop-blur-md border border-red-500/60 font-mono text-[11px] text-red-300 flex items-center gap-2">
+                  <div className="px-2.5 py-1 rounded bg-black/65 backdrop-blur-md border border-red-500/60 font-mono text-[11px] text-red-300 flex items-center gap-2 w-fit">
                     <span>
-                      MMG LOCK: <strong>{activeCmdTargetObj.id}</strong> ({activeCmdTargetObj.range}m)
+                      MMG LOCK: <strong>{activeCmdTargetObj.id}</strong> ({Math.round(activeCmdTargetObj.confidence * 100)}%)
                     </span>
                     <button
                       type="button"
-                      onClick={() => setCmdMmgLockedTarget(null)}
+                      onClick={() => api.lock('commander', null)}
                       className="text-[9px] px-1 rounded bg-red-950 text-red-200 hover:bg-red-800"
                     >
                       X
@@ -1213,16 +1499,27 @@ export default function App() {
                   <span className="text-slate-300">MMG AI:</span>
                   <button
                     type="button"
-                    onClick={() => setCmdMmgAiEnabled((p) => !p)}
+                    onClick={() => api.ai('commander', !cmdMmgAiEnabled)}
                     className={`px-2 py-0.5 rounded font-bold transition ${
                       cmdMmgAiEnabled ? 'bg-emerald-500 text-black' : 'bg-slate-800 text-slate-400'
                     }`}
                   >
                     {cmdMmgAiEnabled ? 'ON' : 'OFF'}
                   </button>
+                  <span className="text-slate-500">TRACE:</span>
+                  <button
+                    type="button"
+                    disabled={!cmdMmgAiEnabled}
+                    onClick={() => armTrace('commander', !cmdTrace)}
+                    className={`px-2 py-0.5 rounded font-bold transition disabled:opacity-40 ${
+                      cmdTrace ? 'bg-emerald-500 text-black' : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {cmdTrace ? (cmdHold?.src === 'trk' ? 'ON · VIT' : 'ON · YOLO') : 'OFF'}
+                  </button>
                 </div>
 
-                {cmdMmgAiEnabled && (
+                {(cmdMmgAiEnabled || cmdMmgTargets.some((t) => t.id === 'C1')) && (
                   <div className="flex flex-col gap-1 p-1.5 rounded bg-black/55 backdrop-blur-md border border-slate-700/70 font-mono text-[10px]">
                     {cmdMmgTargets.map((t) => {
                       const isSel = cmdMmgLockedTarget === t.id;
@@ -1230,7 +1527,7 @@ export default function App() {
                         <button
                           key={t.id}
                           type="button"
-                          onClick={() => setCmdMmgLockedTarget(isSel ? null : t.id)}
+                          onClick={() => (t.id === 'C1' ? api.pick('commander') : api.lock('commander', isSel ? null : t.id))}
                           className={`px-2 py-0.5 rounded text-left transition ${
                             isSel
                               ? 'bg-red-500/30 border border-red-500 text-white'
@@ -1238,7 +1535,7 @@ export default function App() {
                           }`}
                         >
                           {isSel ? '◉ ' : '○ '}
-                          {t.id} ({t.range}m)
+                          {t.id} ({Math.round(t.confidence * 100)}%)
                         </button>
                       );
                     })}
@@ -1253,9 +1550,10 @@ export default function App() {
                   pan={cmdMmgServo.pan}
                   tilt={cmdMmgServo.tilt}
                   onMoveServo={moveCmdMmgServo}
+                  onGrab={() => { if (cmdTrace) armTrace('commander', false); }}
                   panLimits={{ min: cmdLimits.minPan, max: cmdLimits.maxPan }}
                   tiltLimits={{ min: cmdLimits.minTilt, max: cmdLimits.maxTilt }}
-                  speedMultiplier={servoSpeed}
+                  stick={sticks.commander}
                 />
               </div>
             </div>
@@ -1268,12 +1566,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={eStopActive}
-                  onClick={() => {
-                    setWeaponSafetyUnlocked((prev) => {
-                      if (prev) setIsFiringMmg(false);
-                      return !prev;
-                    });
-                  }}
+                  onClick={() => api.safety(!weaponSafetyUnlocked)}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-all ${
                     weaponSafetyUnlocked
                       ? 'bg-amber-500/20 text-amber-300 border-amber-400 shadow-[0_0_12px_rgba(245,158,11,0.35)]'
@@ -1298,14 +1591,14 @@ export default function App() {
               <button
                 type="button"
                 disabled={!weaponSafetyUnlocked || eStopActive || mmgAmmoCount <= 0}
-                onMouseDown={() => weaponSafetyUnlocked && setIsFiringMmg(true)}
-                onMouseUp={() => setIsFiringMmg(false)}
-                onMouseLeave={() => setIsFiringMmg(false)}
+                onMouseDown={() => weaponSafetyUnlocked && !eStopActive && api.fire(true)}
+                onMouseUp={() => api.fire(false)}
+                onMouseLeave={() => api.fire(false)}
                 onTouchStart={(e) => {
                   e.preventDefault();
-                  if (weaponSafetyUnlocked) setIsFiringMmg(true);
+                  if (weaponSafetyUnlocked && !eStopActive) api.fire(true);
                 }}
-                onTouchEnd={() => setIsFiringMmg(false)}
+                onTouchEnd={() => api.fire(false)}
                 className={`flex items-center gap-2 px-5 py-2 rounded-lg text-xs font-extrabold tracking-wider border transition-all ${
                   !weaponSafetyUnlocked || eStopActive
                     ? 'bg-slate-900/90 text-slate-600 border-slate-800 cursor-not-allowed'
@@ -1329,7 +1622,7 @@ export default function App() {
                 {mmgAmmoCount < 250 && (
                   <button
                     type="button"
-                    onClick={() => setMmgAmmoCount(250)}
+                    onClick={() => api.reload()}
                     title="Reload 250-rd Belt"
                     className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
                   >
@@ -1377,6 +1670,43 @@ export default function App() {
                 </div>
               )}
 
+              <div className="flex items-center gap-1 bg-[#13171D] p-1 rounded border border-[#1E242B] w-fit">
+                {[
+                  { id: 'BORESIGHT', label: 'BORESIGHT' },
+                  { id: 'JOYSTICK', label: 'JOYSTICK' },
+                  { id: 'TRACE', label: 'TRACE' }
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setConfigPane(tab.id)}
+                    className={`px-3 py-1 rounded text-[11px] font-mono font-bold tracking-wider ${
+                      configPane === tab.id ? 'bg-amber-500 text-black' : 'text-slate-400 hover:text-slate-100'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {configPane === 'TRACE' ? (
+                <TrackPane
+                  track={track}
+                  onTrack={saveTrack}
+                  gunnerTrace={gunnerTrace}
+                  cmdTrace={cmdTrace}
+                  gunnerAi={gunnerAiEnabled}
+                  cmdAi={cmdMmgAiEnabled}
+                  gunnerAim={gunnerAim}
+                  cmdAim={cmdAim}
+                  gunnerHold={gunnerHold}
+                  cmdHold={cmdHold}
+                  onTrace={armTrace}
+                />
+              ) : configPane === 'JOYSTICK' ? (
+                <StickPane sticks={sticks} onSticks={saveSticks} />
+              ) : (
+              <>
               {/* Two-Column Station Calibration Grid: Gunner vs Commander MMG */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
                 {/* ---------- COLUMN 1: GUNNER TURRET & RETICLE CALIBRATION ---------- */}
@@ -1389,6 +1719,18 @@ export default function App() {
                       SERVO: {gunnerServo.pan.toFixed(1)}° PAN / {gunnerServo.tilt.toFixed(1)}° TILT
                     </span>
                   </div>
+
+                  <FeedSources
+                    station="gunner"
+                    accent="cyan"
+                    feeds={feeds}
+                    setFeeds={setFeeds}
+                    cameras={cameras}
+                    active={gunnerSensor}
+                    onRefresh={refreshCameras}
+                    onSaved={noteSource}
+                    onGimbal={openGimbal}
+                  />
 
                   {/* Interactive Crosshair Boresight Alignment Preview */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
@@ -1562,6 +1904,18 @@ export default function App() {
                     </span>
                   </div>
 
+                  <FeedSources
+                    station="commander"
+                    accent="amber"
+                    feeds={feeds}
+                    setFeeds={setFeeds}
+                    cameras={cameras}
+                    active={cmdMmgSensor}
+                    onRefresh={refreshCameras}
+                    onSaved={noteSource}
+                    onGimbal={openGimbal}
+                  />
+
                   {/* Interactive MMG Crosshair Boresight Alignment Preview */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
                     <div className="relative h-44 rounded-lg bg-[#07090B] border border-slate-800 overflow-hidden flex items-center justify-center">
@@ -1722,8 +2076,8 @@ export default function App() {
                 </section>
               </div>
 
-              {/* Bottom Shared Sensor, AI & Servo Dynamics Panel */}
-              <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] grid grid-cols-1 md:grid-cols-3 gap-5 font-mono text-xs">
+              {/* Bottom Shared Sensor & AI Panel */}
+              <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] grid grid-cols-1 md:grid-cols-2 gap-5 font-mono text-xs">
                 {/* IR Thermal Color Palette */}
                 <div className="flex flex-col gap-2">
                   <span className="text-slate-300 font-semibold">IR THERMAL SENSOR PALETTE</span>
@@ -1761,45 +2115,33 @@ export default function App() {
                     max="0.95"
                     step="0.05"
                     value={aiConfidenceThreshold}
-                    onChange={(e) => setAiConfidenceThreshold(parseFloat(e.target.value))}
+                    onChange={(e) => {
+                      const value = parseFloat(e.target.value);
+                      setAiConfidenceThreshold(value);
+                      api.conf(value);
+                    }}
                     className="w-full accent-cyan-400 cursor-pointer mt-1"
                   />
                   <span className="text-[10px] text-slate-500">
                     Filters bounding boxes below confidence score on both feeds
                   </span>
                 </div>
-
-                {/* Joystick Slew Speed & Deadzone */}
-                <div className="flex flex-col gap-2">
-                  <div className="flex justify-between">
-                    <span className="text-slate-300 font-semibold">SERVO JOYSTICK SLEW RATE</span>
-                    <span className="text-amber-400 font-bold">{servoSpeed.toFixed(1)}x</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.4"
-                    max="2.5"
-                    step="0.1"
-                    value={servoSpeed}
-                    onChange={(e) => setServoSpeed(parseFloat(e.target.value))}
-                    className="w-full accent-amber-400 cursor-pointer mt-1"
-                  />
-                  <div className="flex justify-between text-[10px] text-slate-500">
-                    <span>DEADZONE: {(servoDeadzone * 100).toFixed(0)}%</span>
-                    <button
-                      type="button"
-                      onClick={() => setServoDeadzone((d) => (d >= 0.15 ? 0.05 : +(d + 0.05).toFixed(2)))}
-                      className="text-cyan-400 hover:underline"
-                    >
-                      CYCLE DEADZONE
-                    </button>
-                  </div>
-                </div>
               </section>
+              </>
+              )}
             </div>
           </div>
         )}
       </main>
+      {gimbalView && (
+        <GimbalPopup
+          view={gimbalView}
+          gimbals={gimbals}
+          onClose={() => setGimbalView(null)}
+          onMoved={noteGimbal}
+          onFollow={noteFollow}
+        />
+      )}
     </div>
   );
 }

@@ -1,0 +1,82 @@
+# Each entry is its own stream: usb index, video file, or rtsp url.
+# Two different sources is the normal case. The same source string is opened once.
+
+model: models/drone/yolo26n-drone-1280.pt
+imgsz: 960
+conf: 0.75
+hfov: 48.8
+vfov: 28.6
+kp: 2.0
+max_dps: 60
+track:
+  pan_sign: -1
+  tilt_sign: 1
+  lost_timeout_s: 0.5
+  on_target_deg: 1.0
+  pan:
+    kp: 0.22
+    ki: 0.13
+    kd: 0.1
+    deadband_deg: 0.28
+    max_dps: 26.0
+  tilt:
+    kp: 0.38
+    ki: 0.67
+    kd: 1.16
+    deadband_deg: 0.49
+    max_dps: 24.0
+stations:
+  gunner:
+    active: eo
+    eo:
+      kind: usb
+      source: '1'
+    ir:
+      kind: file
+      source: app/public/DJI_0342_h264.mp4
+    limits:
+      minPan: -120
+      maxPan: 120
+      minTilt: -20
+      maxTilt: 55
+  commander:
+    active: eo
+    eo:
+      kind: file
+      source: app/public/DJI_0342_h264.mp4
+    ir:
+      kind: usb
+      source: '1'
+    limits:
+      minPan: -180
+      maxPan: 180
+      minTilt: -15
+      maxTilt: 65
+sticks:
+  gunner:
+    speed: 0.2
+    sensitivity: 1.0
+    deadzone: 0.05
+    pan_gain: 1.2
+    tilt_gain: 0.2
+    nudge: 0.2
+    invert_pan: false
+    invert_tilt: false
+  commander:
+    speed: 1.0
+    sensitivity: 1.0
+    deadzone: 0.05
+    pan_gain: 1.4
+    tilt_gain: 1.1
+    nudge: 1.5
+    invert_pan: false
+    invert_tilt: false
+gimbals:
+  192.168.144.108:
+    port: 5000
+    follow: false
+    pan: -21.0
+    tilt: 0.0
+    zoom: 1.0
+    zoom_ir: 1.0
+    rev: 28

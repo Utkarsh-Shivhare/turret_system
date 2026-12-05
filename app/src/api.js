@@ -1,0 +1,86 @@
+const send = (url, body) =>
+  fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {})
+  });
+
+export const state = () => fetch("/api/state").then((r) => r.json());
+export const nudge = (station, pan, tilt, by) =>
+  send(`/api/station/${station}/nudge`, by ? { pan, tilt, by } : { pan, tilt });
+export const sensor = (station, mode) => send(`/api/station/${station}/sensor`, { mode });
+export const cameras = () => fetch("/api/cameras").then((r) => r.json());
+export const source = (station, sensor, kind, value) =>
+  fetch(`/api/station/${station}/source`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sensor, kind, source: value })
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "could not set source");
+    return data;
+  });
+export const lock = (station, id) => send(`/api/station/${station}/lock`, { id });
+export const pick = (station, x, y) =>
+  send(`/api/station/${station}/pick`, x == null ? { drop: true } : { x, y });
+export const ai = (station, on) => send(`/api/station/${station}/ai`, { on });
+export const trace = (station, on) => send(`/api/station/${station}/trace`, { on });
+export const track = (gains) => send("/api/track", gains);
+export const sticks = (profiles) => send("/api/sticks", profiles);
+export const gimbalZoomSteps = (host, sensor, steps) =>
+  fetch("/api/gimbal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host, sensor, steps })
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "zoom did not change");
+    return data;
+  });
+export const gimbalZoomTo = (host, sensor, zoom) =>
+  fetch("/api/gimbal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host, sensor, zoom })
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "zoom did not change");
+    return data;
+  });
+export const gimbalZoom = (host, sensor, direction) =>
+  fetch("/api/gimbal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host, sensor, zoom: direction })
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "zoom did not change");
+    return data;
+  });
+export const gimbalFollow = (host, follow) =>
+  fetch("/api/gimbal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host, follow: !!follow })
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "mount follow did not change");
+    return data;
+  });
+export const gimbal = (host, pan, tilt, save) =>
+  fetch("/api/gimbal", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ host, pan, tilt, save: !!save })
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "gimbal did not move");
+    return data;
+  });
+export const zero = (which) => send("/api/zero", { which });
+export const limits = (station, lim) => send(`/api/station/${station}/limits`, lim);
+export const fire = (on) => send("/api/commander/fire", { on });
+export const safety = (on) => send("/api/safety", { on });
+export const estop = (on) => send("/api/estop", { on });
+export const reload = () => send("/api/reload");
+export const conf = (value) => send("/api/conf", { value });

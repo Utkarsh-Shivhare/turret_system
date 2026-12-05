@@ -1,0 +1,346 @@
+"""ESP calls. Each function writes the value and, when the board is connected, sends it.
+
+Gunner is main pan/tilt. Commander is search pan/tilt.
+The board has no roll axis: the HUD tilt stick is tilt (pitch), the pan stick is pan.
+"""
+import glob
+import sys
+import threading
+import time
+from pathlib import Path
+
+from backend import follow
+
+_lock = threading.Lock()
+MANUAL_HOLD = 0.15
+# Commander steps on the gunner turret outrank the gunner's own stick while this is fresh.
+OVERRIDE_HOLD = 0.5
+_ROOT = Path(__file__).resolve().parents[1]
+_link = None
+
+angles = {"gunner": {"pan": 0.0, "tilt": 0.0}, "commander": {"pan": 0.0, "tilt": 0.0}}
+limits = {
+    "gunner": {"minPan": -120, "maxPan": 120, "minTilt": -20, "maxTilt": 55},
+    "commander": {"minPan": -180, "maxPan": 180, "minTilt": -15, "maxTilt": 65},
+}
+_manual_at = {"gunner": 0.0, "commander": 0.0}
+_override_at = {"gunner": 0.0}
+_hold = {"gunner": (0.0, 0.0), "commander": (0.0, 0.0)}
+_integ_at = {"gunner": 0.0, "commander": 0.0}
+_sent = {"gunner": None, "commander": None}
+_sent_at = {"gunner": 0.0, "commander": 0.0}
+ai = {"gunner": True, "commander": True}
+trace = {"gunner": False, "commander": False}
+locked = {"gunner": None, "commander": None}
+sensor = {"gunner": "EO", "commander": "EO"}
+estop = False
+safety = False
+fire = False
+ammo = 250
+_acc = 0.0
+
+
+def _clamp(station, pan, tilt):
+    lim = limits[station]
+    return (
+        max(lim["minPan"], min(lim["maxPan"], pan)),
+        max(lim["minTilt"], min(lim["maxTilt"], tilt)),
+    )
+
+
+def _telemetry(station):
+    link = _link
+    if link is None or link.latest is None:
+        return None
+    stamp, tel = link.latest
+    if time.monotonic() - stamp > 0.4:
+        return None
+    ang = tel.angles
+    if station == "gunner":
+        return float(ang[2]), float(ang[3])
+    return float(ang[0]), float(ang[1])
+
+
+def _commander_owns_gunner(now=None):
+    now = time.monotonic() if now is None else now
+    return now - _override_at["gunner"] < OVERRIDE_HOLD
+
+
+def add(station, dpan, dtilt, manual, by=None):
+    """Joystick step. A manual command turns auto-trace off and the stick owns the axes.
+
+    A commander step on the gunner turret is the one that counts. Gunner steps are
+    dropped until the commander stick has been idle for OVERRIDE_HOLD.
+    """
+    commander = station == "gunner" and by == "commander"
+    release = False
+    if manual:
+        with _lock:
+            if station == "gunner" and not commander and _commander_owns_gunner():
+                return
+            release = trace[station]
+        if release:
+            tel = _telemetry(station)
+            if tel is not None:
+                with _lock:
+                    if station == "gunner" and not commander and _commander_owns_gunner():
+                        return
+                    angles[station]["pan"] = round(tel[0], 2)
+                    angles[station]["tilt"] = round(tel[1], 2)
+    with _lock:
+        if estop:
+            return
+        if station == "gunner" and not commander and _commander_owns_gunner():
+            return
+        if manual:
+            _manual_at[station] = time.monotonic()
+            trace[station] = False
+            if commander:
+                _override_at["gunner"] = time.monotonic()
+        elif not trace[station] or time.monotonic() - _manual_at[station] < MANUAL_HOLD:
+            return
+        pan, tilt = _clamp(station, angles[station]["pan"] + dpan, angles[station]["tilt"] + dtilt)
+        angles[station]["pan"] = round(pan, 2)
+        angles[station]["tilt"] = round(tilt, 2)
+        sent = (angles[station]["pan"], angles[station]["tilt"])
+    if release:
+        follow.reset(station)
+        stop_rate(station)
+    _move(station, *sent)
+
+
+def _clip_rate(station, pan_dps, tilt_dps):
+    ang = angles[station]
+    lim = limits[station]
+    if ang["pan"] <= lim["minPan"] + 0.05 and pan_dps < 0:
+        pan_dps = 0.0
+    if ang["pan"] >= lim["maxPan"] - 0.05 and pan_dps > 0:
+        pan_dps = 0.0
+    if ang["tilt"] <= lim["minTilt"] + 0.05 and tilt_dps < 0:
+        tilt_dps = 0.0
+    if ang["tilt"] >= lim["maxTilt"] - 0.05 and tilt_dps > 0:
+        tilt_dps = 0.0
+    return pan_dps, tilt_dps
+
+
+def drive(station, pan_dps, tilt_dps):
+    """Hold a pan/tilt speed while auto-trace is on. The speed runs until the next command."""
+    now = time.monotonic()
+    tel = _telemetry(station)
+    with _lock:
+        if estop or not trace[station]:
+            return
+        if station == "gunner" and _commander_owns_gunner(now):
+            return
+        if tel is not None:
+            angles[station]["pan"] = round(tel[0], 2)
+            angles[station]["tilt"] = round(tel[1], 2)
+        else:
+            dt = min(0.2, now - _integ_at[station]) if _integ_at[station] else 0.0
+            _integ_at[station] = now
+            held = _hold[station]
+            pan, tilt = _clamp(
+                station,
+                angles[station]["pan"] + held[0] * dt,
+                angles[station]["tilt"] + held[1] * dt,
+            )
+            angles[station]["pan"] = round(pan, 2)
+            angles[station]["tilt"] = round(tilt, 2)
+        pan_dps, tilt_dps = _clip_rate(station, round(float(pan_dps), 2), round(float(tilt_dps), 2))
+        _hold[station] = (pan_dps, tilt_dps)
+        prev = _sent[station]
+        changed = prev is None or abs(prev[0] - pan_dps) > 0.05 or abs(prev[1] - tilt_dps) > 0.05
+        if not changed and now - _sent_at[station] < 0.1:
+            return
+        _sent[station] = (pan_dps, tilt_dps)
+        _sent_at[station] = now
+    _velocity(station, pan_dps, tilt_dps)
+
+
+def _axes(station):
+    from turret import protocol as p
+    if station == "gunner":
+        return p.Axis.MAIN_PAN, p.Axis.MAIN_TILT
+    return p.Axis.SEARCH_PAN, p.Axis.SEARCH_TILT
+
+
+def _move(station, pan, tilt):
+    link = _link
+    if link is None:
+        return
+    pan_axis, tilt_axis = _axes(station)
+    link.set_position(pan_axis, pan, 60.0)
+    link.set_position(tilt_axis, tilt, 60.0)
+
+
+def _velocity(station, pan_dps, tilt_dps):
+    link = _link
+    if link is None:
+        return
+    pan_axis, tilt_axis = _axes(station)
+    link.set_velocity(pan_axis, float(pan_dps))
+    link.set_velocity(tilt_axis, float(tilt_dps))
+
+
+def stop_rate(station):
+    _hold[station] = (0.0, 0.0)
+    _sent[station] = (0.0, 0.0)
+    _velocity(station, 0.0, 0.0)
+
+
+def open_link():
+    """Open the Espressif board on the current usbmodem port and enable the axes."""
+    global _link
+    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    if not ports:
+        return None
+    sys.path.insert(0, str(_ROOT / "laptop"))
+    from turret.link import TurretLink
+    _link = TurretLink(ports[0]).open()
+    _link.enable(True)
+    return ports[0]
+
+
+def zero(which):
+    with _lock:
+        if estop:
+            return False
+        names = ("gunner", "commander") if which == "ALL" else (which,)
+        for name in names:
+            angles[name] = {"pan": 0.0, "tilt": 0.0}
+            trace[name] = False
+        parked = list(names)
+    for name in parked:
+        follow.reset(name)
+        stop_rate(name)
+        _move(name, 0.0, 0.0)
+    return True
+
+
+def set_sensor(station, mode):
+    with _lock:
+        sensor[station] = mode
+
+
+def set_lock(station, box_id):
+    with _lock:
+        locked[station] = box_id or None
+
+
+def set_ai(station, on):
+    stop = False
+    with _lock:
+        ai[station] = bool(on)
+        if not on:
+            locked[station] = None
+            if trace[station]:
+                trace[station] = False
+                stop = True
+    if stop:
+        follow.reset(station)
+        stop_rate(station)
+
+
+def set_trace(station, on):
+    with _lock:
+        blocked = station == "gunner" and on and _commander_owns_gunner()
+        trace[station] = bool(on) and ai[station] and not estop and not blocked
+        enabled = trace[station]
+    follow.reset(station)
+    if not enabled:
+        stop_rate(station)
+
+
+def trace_on(station):
+    with _lock:
+        return trace[station]
+
+
+def set_limits(station, lim):
+    with _lock:
+        for key in ("minPan", "maxPan", "minTilt", "maxTilt"):
+            if key in lim:
+                limits[station][key] = float(lim[key])
+
+
+def set_estop(on):
+    global estop, safety, fire
+    with _lock:
+        estop = bool(on)
+        if estop:
+            safety = False
+            fire = False
+            trace["gunner"] = False
+            trace["commander"] = False
+            _override_at["gunner"] = 0.0
+    if estop:
+        follow.reset("gunner")
+        follow.reset("commander")
+    if _link is not None and estop:
+        _link.stop_all()
+
+
+def set_safety(on):
+    global safety, fire
+    with _lock:
+        if estop:
+            return
+        safety = bool(on)
+        if not safety:
+            fire = False
+
+
+def set_fire(on):
+    global fire
+    with _lock:
+        if on and (not safety or estop or ammo <= 0):
+            fire = False
+            return
+        fire = bool(on)
+
+
+def reload():
+    global ammo
+    with _lock:
+        ammo = 250
+
+
+def tick(dt):
+    global ammo, fire, _acc
+    with _lock:
+        if not fire:
+            return
+        _acc += dt
+        while _acc >= 0.085 and ammo > 0:
+            _acc -= 0.085
+            ammo -= 1
+        if ammo <= 0:
+            ammo = 0
+            fire = False
+
+
+def ai_on(station):
+    with _lock:
+        return ai[station]
+
+
+def lock_of(station):
+    with _lock:
+        return locked[station]
+
+
+def view():
+    with _lock:
+        state = {
+            "estop": estop, "safety": safety, "fire": fire, "ammo": ammo,
+            "gunner": {
+                "angle": dict(angles["gunner"]), "lock": locked["gunner"], "ai": ai["gunner"],
+                "trace": trace["gunner"], "sensor": sensor["gunner"], "override": _commander_owns_gunner(),
+            },
+            "commander": {"angle": dict(angles["commander"]), "lock": locked["commander"], "ai": ai["commander"], "trace": trace["commander"], "sensor": sensor["commander"]},
+            "limits": {"gunner": dict(limits["gunner"]), "commander": dict(limits["commander"])},
+        }
+    link = _link
+    tel = None if link is None or link.latest is None else link.latest[1]
+    state["esp"] = None if tel is None else [round(a, 2) for a in tel.angles]
+    return state

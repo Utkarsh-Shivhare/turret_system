@@ -1,4 +1,5 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-html,body,#root{margin:0;height:100%}
+html,body,#root{margin:0;width:100%;height:var(--app-h,100dvh);overflow:hidden;overscroll-behavior:none;background:#0A0C0E}
+body,#root{position:fixed;inset:0}

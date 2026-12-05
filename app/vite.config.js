@@ -21,5 +21,13 @@ export default defineConfig({
     ],
     dedupe: ['react', 'react-dom']
   },
-  server: { port: 5173, fs: { allow: ['../..'] } }
+  server: {
+    host: true,
+    port: 5173,
+    fs: { allow: ['../..'] },
+    proxy: {
+      '/api': 'http://127.0.0.1:8000',
+      '/stream': { target: 'http://127.0.0.1:8000', timeout: 0, proxyTimeout: 0 }
+    }
+  }
 });
