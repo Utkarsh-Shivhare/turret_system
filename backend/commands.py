@@ -191,7 +191,11 @@ def stop_rate(station):
 def open_link():
     """Open the Espressif board on the current usbmodem port and enable the axes."""
     global _link
-    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+    ports = sorted(
+        glob.glob("/dev/cu.usbmodem*")
+        + glob.glob("/dev/ttyACM*")
+        + glob.glob("/dev/ttyUSB*")
+    )
     if not ports:
         return None
     sys.path.insert(0, str(_ROOT / "laptop"))

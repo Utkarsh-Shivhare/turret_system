@@ -3,10 +3,13 @@
     python -m backend.server
 """
 import json
+import os
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse
 
 import cv2
@@ -15,6 +18,23 @@ import numpy as np
 from backend import commands, config, detect, follow, gimbal, hold, sources
 
 cfg = config.load()
+_DIST = config.ROOT / "app" / "dist"
+_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".mp4": "video/mp4",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+}
 raw_jpegs = {}
 det_jpegs = {}
 trace_jpegs = {}
@@ -196,7 +216,12 @@ def _detect_loop():
             if frame is None:
                 continue
             lock_id = commands.lock_of(name)
-            boxes = detect.boxes(frame, name, lock_id)
+            try:
+                boxes = detect.boxes(frame, name, lock_id)
+            except Exception as exc:
+                print(f"detect: {name} {exc}", flush=True)
+                time.sleep(2)
+                continue
             tracing = commands.trace_on(name)
             box = next((item for item in boxes if item["id"] == lock_id), None)
             with _state:
@@ -245,10 +270,7 @@ def _snapshot():
 _cams = {"at": 0.0, "rows": []}
 
 
-def _camera_list():
-    now = time.monotonic()
-    if _cams["rows"] and now - _cams["at"] < 20:
-        return _cams["rows"]
+def _darwin_cameras():
     rows = []
     try:
         out = subprocess.check_output(
@@ -264,11 +286,59 @@ def _camera_list():
             if index.isdigit() and name:
                 rows.append({"index": index, "name": name})
     except (OSError, ValueError, subprocess.SubprocessError):
-        rows = []
+        return []
+    return rows
+
+
+def _v4l_cameras():
+    rows = []
+    root = Path("/sys/class/video4linux")
+    if not root.is_dir():
+        return rows
+    for dev in sorted(root.glob("video*")):
+        index = dev.name.removeprefix("video")
+        if not index.isdigit():
+            continue
+        try:
+            name = (dev / "name").read_text().strip()
+        except OSError:
+            name = dev.name
+        rows.append({"index": index, "name": name or dev.name})
+    return rows
+
+
+def _camera_list():
+    now = time.monotonic()
+    if _cams["rows"] and now - _cams["at"] < 20:
+        return _cams["rows"]
+    rows = _darwin_cameras() if sys.platform == "darwin" else _v4l_cameras()
     if not rows:
         rows = [{"index": "0", "name": "Camera 0"}, {"index": "1", "name": "Camera 1"}]
     _cams["at"], _cams["rows"] = now, rows
     return rows
+
+
+def _hud_file(url_path):
+    """Built HUD, when app/dist exists. API and streams stay on this same server."""
+    index = _DIST / "index.html"
+    if not index.is_file():
+        return None
+    rel = urlparse(url_path).path
+    if rel.startswith("/api") or rel.startswith("/stream"):
+        return None
+    root = _DIST.resolve()
+    name = rel.lstrip("/")
+    if name:
+        candidate = (root / name).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return None
+        if candidate.is_file():
+            return candidate
+        if "." in Path(name).name:
+            return None
+    return index
 
 
 def _set_source(station, body):
@@ -353,11 +423,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _file(self, path):
+        data = path.read_bytes()
+        kind = _MIME.get(path.suffix.lower(), "application/octet-stream")
+        self._send(200, data, kind)
+
     def _body(self):
         n = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
+        hud = _hud_file(self.path)
+        if hud is not None:
+            return self._file(hud)
         if self.path in ("/", "/index.html"):
             page = (
                 "<!doctype html><meta charset=utf-8><title>Feeds</title>"
@@ -756,18 +834,26 @@ def _open_configured():
         src = station[mode]
         sources.use(name, src["kind"], config.resolve(src))
     model = config.ROOT / cfg["model"]
-    detect.init(model, cfg["imgsz"], cfg["conf"])
+    try:
+        detect.init(model, cfg["imgsz"], cfg["conf"])
+    except Exception as exc:
+        print(f"detect: not started ({exc})", flush=True)
     follow.init(cfg)
     threading.Thread(target=_recall_gimbals, name="gimbal", daemon=True).start()
 
 
 def main():
-    port = commands.open_link()
-    print(f"esp: {port or 'not connected'}", flush=True)
+    host = os.environ.get("TURRET_HOST", "127.0.0.1")
+    http_port = int(os.environ.get("TURRET_PORT", "8000"))
+    link = commands.open_link()
+    print(f"esp: {link or 'not connected'}", flush=True)
+    httpd = ThreadingHTTPServer((host, http_port), Handler)
+    threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
+    print(f"hud: http://{host}:{http_port}/", flush=True)
     _open_configured()
     threading.Thread(target=_camera_loop, name="camera", daemon=True).start()
     threading.Thread(target=_detect_loop, name="detect", daemon=True).start()
-    ThreadingHTTPServer(("127.0.0.1", 8000), Handler).serve_forever()
+    threading.Event().wait()
 
 
 if __name__ == "__main__":

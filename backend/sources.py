@@ -1,4 +1,5 @@
 """Open one capture per distinct source. usb, file, and rtsp all use VideoCapture."""
+import sys
 import threading
 import time
 import cv2
@@ -19,8 +20,9 @@ class _Grabber:
 
     def _open(self):
         if self.kind == "usb":
-            # AVFoundation index. 1 is the C270 HD WEBCAM; 0 is the built-in camera.
-            cap = cv2.VideoCapture(int(self.source), cv2.CAP_AVFOUNDATION)
+            # Mac cameras are AVFoundation indexes. Jetson and other Linux boards are V4L2.
+            backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_V4L2
+            cap = cv2.VideoCapture(int(self.source), backend)
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         elif self.kind == "rtsp":

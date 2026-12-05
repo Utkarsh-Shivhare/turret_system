@@ -1,0 +1,18 @@
+[Unit]
+Description=Turret HUD
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=utkarsh
+Group=utkarsh
+WorkingDirectory=/home/utkarsh/turret_system
+ExecStart=/home/utkarsh/turret_system/jetson/serve.sh
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
