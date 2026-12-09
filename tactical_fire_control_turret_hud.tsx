@@ -104,7 +104,7 @@ const ServoJoystickOverlay = ({
       const tiltIn = stick.invert_tilt ? vy : -vy;
       const dPan = stickAxis(panIn, stick.deadzone, stick.sensitivity) * stick.pan_gain * stick.speed;
       const dTilt = stickAxis(tiltIn, stick.deadzone, stick.sensitivity) * stick.tilt_gain * stick.speed;
-      if (dPan !== 0 || dTilt !== 0) onMoveServo(dPan, dTilt);
+      if (dPan !== 0 || dTilt !== 0) onMoveServo(dPan, dTilt, true);
     }, STICK_TICK_MS);
     return () => clearInterval(interval);
   }, [dragging, blocked, onMoveServo, stick]);
@@ -139,6 +139,7 @@ const ServoJoystickOverlay = ({
       setDragging(false);
       setKnobPos({ x: 0, y: 0 });
       dragVectorRef.current = { vx: 0, vy: 0 };
+      onMoveServo(0, 0, true);
     };
 
     window.addEventListener('mousemove', handleMove);
@@ -151,7 +152,7 @@ const ServoJoystickOverlay = ({
       window.removeEventListener('touchmove', handleMove);
       window.removeEventListener('touchend', handleUp);
     };
-  }, [dragging, updateStickFromEvent]);
+  }, [dragging, updateStickFromEvent, onMoveServo]);
 
   const nudge = (dPan, dTilt) => {
     if (blocked) return;
@@ -1074,7 +1075,10 @@ export default function App() {
 
   useEffect(() => {
     let stop = false;
+    let busy = false;
     const tick = () => {
+      if (stop || busy) return;
+      busy = true;
       api.state().then((s) => {
         if (stop || !s?.gunner) return;
         setEStopActive(s.estop);
@@ -1128,7 +1132,7 @@ export default function App() {
           }
           if (s.motors) setMotors(motorState(s.motors));
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { busy = false; });
     };
     tick();
     const id = setInterval(tick, 200);
@@ -1149,9 +1153,9 @@ export default function App() {
     if (synced.current) api.limits('commander', cmdLimits);
   }, [cmdLimits]);
 
-  const moveGunnerServo = useCallback((dPan, dTilt) => { api.nudge('gunner', dPan, dTilt, 'gunner'); }, []);
-  const moveGunnerFromCommander = useCallback((dPan, dTilt) => { api.nudge('gunner', dPan, dTilt, 'commander'); }, []);
-  const moveCmdMmgServo = useCallback((dPan, dTilt) => { api.nudge('commander', dPan, dTilt, 'commander'); }, []);
+  const moveGunnerServo = useCallback((dPan, dTilt, coalesce) => { api.nudge('gunner', dPan, dTilt, 'gunner', coalesce); }, []);
+  const moveGunnerFromCommander = useCallback((dPan, dTilt, coalesce) => { api.nudge('gunner', dPan, dTilt, 'commander', coalesce); }, []);
+  const moveCmdMmgServo = useCallback((dPan, dTilt, coalesce) => { api.nudge('commander', dPan, dTilt, 'commander', coalesce); }, []);
   const armTrace = useCallback((station, on) => {
     if (station === 'gunner') setGunnerTrace(on);
     else setCmdTrace(on);

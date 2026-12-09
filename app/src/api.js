@@ -5,9 +5,37 @@ const send = (url, body) =>
     body: JSON.stringify(body || {})
   });
 
+const nudgeLanes = {};
+
+const nudgeLane = (station) => {
+  if (!nudgeLanes[station]) nudgeLanes[station] = { seq: 0, pending: null, queue: [], busy: false };
+  return nudgeLanes[station];
+};
+
+const pumpNudge = (station) => {
+  const lane = nudgeLane(station);
+  if (lane.busy) return;
+  const sample = lane.queue.shift() || lane.pending;
+  if (!sample) return;
+  if (sample === lane.pending) lane.pending = null;
+  lane.busy = true;
+  const body = { pan: sample.pan, tilt: sample.tilt, seq: sample.seq };
+  if (sample.by) body.by = sample.by;
+  send(`/api/station/${station}/nudge`, body).finally(() => {
+    lane.busy = false;
+    pumpNudge(station);
+  });
+};
+
 export const state = () => fetch("/api/state").then((r) => r.json());
-export const nudge = (station, pan, tilt, by) =>
-  send(`/api/station/${station}/nudge`, by ? { pan, tilt, by } : { pan, tilt });
+export const nudge = (station, pan, tilt, by, coalesce) => {
+  const lane = nudgeLane(station);
+  lane.seq += 1;
+  const sample = { pan, tilt, by, seq: lane.seq };
+  if (coalesce) lane.pending = sample;
+  else lane.queue.push(sample);
+  pumpNudge(station);
+};
 export const sensor = (station, mode) => send(`/api/station/${station}/sensor`, { mode });
 export const cameras = () => fetch("/api/cameras").then((r) => r.json());
 export const source = (station, sensor, kind, value) =>

@@ -434,7 +434,14 @@ class Handler(BaseHTTPRequestHandler):
             who = body.get("by")
             if who not in ("gunner", "commander"):
                 who = None
-            commands.add(station, float(body.get("pan", 0)), float(body.get("tilt", 0)), manual=True, by=who)
+            commands.add(
+                station,
+                float(body.get("pan", 0)),
+                float(body.get("tilt", 0)),
+                manual=True,
+                by=who,
+                seq=body.get("seq"),
+            )
         elif action == "sensor":
             _apply_sensor(station, body["mode"])
         elif action == "source":
