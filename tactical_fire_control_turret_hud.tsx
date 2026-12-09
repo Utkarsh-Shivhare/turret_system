@@ -606,14 +606,43 @@ function StickPane({ sticks, onSticks }) {
   );
 }
 
-function MotorPane({ motors, onMotors }) {
+function MotorPane({ motors, onMotors, ports, onRefreshPorts }) {
   const column = (axis, tone, title) => {
     const row = { ...MOTOR0[axis], ...motors[axis] };
     const color = tone === 'cyan' ? 'text-cyan-400' : 'text-amber-400';
     const set = (field, value) => onMotors({ ...motors, [axis]: { ...row, [field]: value } });
+    const choose = (path) => onMotors({ ...motors, [axis]: { ...row, port: path }, reconnect: axis });
     return (
       <div className="flex flex-col gap-2">
         <span className={`font-mono text-xs font-bold tracking-wider ${color}`}>{title}</span>
+        <div className="flex items-center justify-between gap-2">
+          <span className={row.connected ? 'text-emerald-400' : 'text-amber-400'}>
+            {row.connected ? 'LINKED' : 'PORT MISSING'}
+          </span>
+          <span className="text-[10px] text-slate-500 truncate">{row.port ? row.port.split('/').pop() : 'no port chosen'}</span>
+        </div>
+        {row.error && !row.connected ? (
+          <span className="text-[10px] text-rose-400 break-all">{row.error}</span>
+        ) : null}
+        <div className="flex flex-col gap-1 max-h-40 overflow-auto">
+          {ports.length === 0 ? (
+            <span className="text-[10px] text-slate-500">No serial ports. Plug in the adapter and refresh.</span>
+          ) : ports.map((item) => (
+            <button
+              key={item.path}
+              type="button"
+              onClick={() => choose(item.path)}
+              className={`px-2 py-1.5 rounded border text-left ${
+                row.port === item.path
+                  ? 'border-cyan-500 bg-slate-900 text-slate-100'
+                  : 'border-slate-700 bg-slate-950 text-slate-300'
+              }`}
+            >
+              <span className="block">{item.name}</span>
+              <span className="block text-[10px] text-slate-500">{item.present ? 'on this machine' : 'missing'}</span>
+            </button>
+          ))}
+        </div>
         <TrackKnob
           label="MAX RPM"
           tone={tone}
@@ -666,12 +695,19 @@ function MotorPane({ motors, onMotors }) {
   };
   return (
     <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] flex flex-col gap-4 font-mono text-xs">
-      <div>
+      <div className="flex items-center justify-between gap-3">
         <span className="text-slate-200 font-semibold tracking-wider">GUNNER MOTOR FOLLOW</span>
-        <p className="text-[10px] text-slate-500 mt-1">
-          Pan is port 4 and tilt is port 3. Speed follows the stick, and the opposite side reverses the shaft. Full stick is the degrees per second that reaches max rpm. Accel and decel are how fast the drive catches that speed. Shaft reversed flips that motor only.
-        </p>
+        <button
+          type="button"
+          onClick={onRefreshPorts}
+          className="px-2 py-1.5 rounded border border-slate-700 bg-slate-900 text-slate-200"
+        >
+          REFRESH PORTS
+        </button>
       </div>
+      <p className="text-[10px] text-slate-500">
+        Refresh reads the serial ports on this machine. Choose one to connect that shaft. A missing port stays closed until you pick a port that is plugged in.
+      </p>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {column('pan', 'cyan', 'PAN  PORT 4')}
         {column('tilt', 'amber', 'TILT  PORT 3')}
@@ -989,6 +1025,7 @@ export default function App() {
   const [track, setTrack] = useState(TRACK0);
   const [sticks, setSticks] = useState({ gunner: { ...STICK0 }, commander: { ...STICK0 } });
   const [motors, setMotors] = useState({ pan: { ...MOTOR0.pan }, tilt: { ...MOTOR0.tilt } });
+  const [motorPorts, setMotorPorts] = useState([]);
   const [configPane, setConfigPane] = useState('BORESIGHT');
   const [gunnerLimits, setGunnerLimits] = useState({ minPan: -120, maxPan: 120, minTilt: -20, maxTilt: 55 });
   const [cmdLimits, setCmdLimits] = useState({ minPan: -180, maxPan: 180, minTilt: -15, maxTilt: 65 });
@@ -1107,8 +1144,25 @@ export default function App() {
     api.sticks(next);
   }, []);
   const saveMotors = useCallback((next) => {
-    setMotors(next);
-    api.motors(next);
+    const { reconnect, ...rest } = next;
+    setMotors({
+      pan: { ...MOTOR0.pan, ...rest.pan },
+      tilt: { ...MOTOR0.tilt, ...rest.tilt }
+    });
+    api.motors(next).then((data) => {
+      if (data && data.motors) {
+        setMotors({
+          pan: { ...MOTOR0.pan, ...data.motors.pan },
+          tilt: { ...MOTOR0.tilt, ...data.motors.tilt }
+        });
+      }
+    }).catch((err) => {
+      setConfigToast(err.message || 'MOTOR PORT FAILED');
+      setTimeout(() => setConfigToast(null), 2600);
+    });
+  }, []);
+  const refreshMotorPorts = useCallback(() => {
+    api.motorPorts().then((data) => setMotorPorts(data.ports || [])).catch(() => setMotorPorts([]));
   }, []);
 
   const triggerAutoZero = (station) => {
@@ -1769,7 +1823,10 @@ export default function App() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setConfigPane(tab.id)}
+                    onClick={() => {
+                      setConfigPane(tab.id);
+                      if (tab.id === 'MOTORS') refreshMotorPorts();
+                    }}
                     className={`px-3 py-1 rounded text-[11px] font-mono font-bold tracking-wider ${
                       configPane === tab.id ? 'bg-amber-500 text-black' : 'text-slate-400 hover:text-slate-100'
                     }`}
@@ -1796,7 +1853,7 @@ export default function App() {
               ) : configPane === 'JOYSTICK' ? (
                 <StickPane sticks={sticks} onSticks={saveSticks} />
               ) : configPane === 'MOTORS' ? (
-                <MotorPane motors={motors} onMotors={saveMotors} />
+                <MotorPane motors={motors} onMotors={saveMotors} ports={motorPorts} onRefreshPorts={refreshMotorPorts} />
               ) : (
               <>
               {/* Two-Column Station Calibration Grid: Gunner vs Commander MMG */}
