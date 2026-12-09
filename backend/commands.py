@@ -28,6 +28,7 @@ limits = {
 }
 _manual_at = {"gunner": 0.0, "commander": 0.0}
 _override_at = {"gunner": 0.0}
+_cmd_seq = {"gunner": 0, "commander": 0}
 _hold = {"gunner": (0.0, 0.0), "commander": (0.0, 0.0)}
 _integ_at = {"gunner": 0.0, "commander": 0.0}
 _sent = {"gunner": None, "commander": None}
@@ -69,12 +70,24 @@ def _commander_owns_gunner(now=None):
     return now - _override_at["gunner"] < OVERRIDE_HOLD
 
 
-def add(station, dpan, dtilt, manual, by=None):
+def add(station, dpan, dtilt, manual, by=None, seq=None):
     """Joystick step. A manual command turns auto-trace off and the stick owns the axes.
 
     A commander step on the gunner turret is the one that counts. Gunner steps are
     dropped until the commander stick has been idle for OVERRIDE_HOLD.
+    An older seq than the one already applied is dropped, so a late packet cannot
+    replay motion after the stick has moved on.
     """
+    if seq is not None:
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            seq = None
+    if seq is not None:
+        with _lock:
+            if seq <= _cmd_seq[station]:
+                return
+            _cmd_seq[station] = seq
     commander = station == "gunner" and by == "commander"
     release = False
     if manual:

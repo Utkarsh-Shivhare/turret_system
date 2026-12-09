@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-RELEASE_S = 0.12
+RELEASE_S = 0.4
 DEADBAND_DPS = 0.4
 _DEFAULTS = {
     "port": "/dev/cu.usbserial-FT8LB8Z83",
@@ -335,6 +335,7 @@ class _Drive:
                     else:
                         dps = self._dps
             want = signed_rpm(dps, max_rpm, max_dps)
+            fresh = False
             try:
                 if want != shown:
                     with self._io:
@@ -357,6 +358,7 @@ class _Drive:
                     with self._lock:
                         self._direction = 0 if want == 0 else (1 if want > 0 else -1)
                         self._rpm = abs(want)
+                        fresh = abs(self._dps - dps) > 1e-6
                 elif jogging and now - polled_at > 1.0:
                     polled_at = now
                     self._poll()
@@ -367,6 +369,8 @@ class _Drive:
                     self._started = False
                     break
                 print(f"{self.label}: {exc}", flush=True)
+            if fresh:
+                continue
             time.sleep(0.02)
 
     def _poll(self):
@@ -411,7 +415,7 @@ class _Drive:
         self._write(P03_59, 5)
         self._write(P03_59, 0)
 
-    def _transact(self, request, timeout=0.25):
+    def _transact(self, request, timeout=0.08):
         ser = self._ser
         ser.reset_input_buffer()
         ser.write(request)
