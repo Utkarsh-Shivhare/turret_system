@@ -44,9 +44,15 @@ P13_01 = 1301
 P13_36 = 1336
 P13_53 = 1353
 
-_motors = {"pan": None, "tilt": None}
-_errors = {"pan": "", "tilt": ""}
+_STATIONS = ("gunner", "commander")
+_AXES = ("pan", "tilt")
+_motors = {f"{station}_{axis}": None for station in _STATIONS for axis in _AXES}
+_errors = {name: "" for name in _motors}
 _shutdown_registered = False
+
+
+def _key(station, axis):
+    return f"{station}_{axis}"
 
 
 def signed_rpm(dps, max_rpm, max_dps):
@@ -155,8 +161,10 @@ def list_ports(remember=()):
 class _Drive:
     def __init__(self, cfg, label):
         self.label = label
-        chosen = cfg.get("port") if isinstance(cfg, dict) else None
-        self.port = _resolve_port(chosen) if chosen else _pick_port("")
+        if isinstance(cfg, dict) and "port" in cfg:
+            self.port = _resolve_port(cfg.get("port"))
+        else:
+            self.port = _pick_port("")
         self.baud = int(cfg.get("baud", _DEFAULTS["baud"]))
         self.slave = int(cfg.get("slave", _DEFAULTS["slave"]))
         self.min_rpm = int(cfg.get("min_rpm", _DEFAULTS["min_rpm"]))
@@ -485,11 +493,15 @@ def _shutdown():
 
 
 def _open_named(name, cfg, label):
-    """Open one R6L. Returns the port, or None when that axis stays on the ESP."""
+    """Open one R6L. Returns the port, or None when that axis stays closed."""
     global _shutdown_registered
     current = _motors.get(name)
     if current is not None:
         return current.port if current._run else None
+    chosen = str((cfg or {}).get("port") or "").strip()
+    if not chosen:
+        _errors[name] = ""
+        return None
     drive = _Drive(cfg or {}, label)
     if not drive.port:
         _errors[name] = "that port is not on this machine"
@@ -511,26 +523,34 @@ def _open_named(name, cfg, label):
     return port
 
 
+def open_axis(station, axis, cfg=None):
+    """Open one station shaft. An empty port leaves that shaft closed."""
+    if station not in _STATIONS or axis not in _AXES:
+        return None
+    return _open_named(_key(station, axis), cfg or {}, f"{station} {axis}")
+
+
 def open(cfg=None):
-    """Open PORT4 for gunner pan."""
-    return _open_named("pan", cfg, "pan motor")
+    """Open the gunner pan shaft."""
+    return open_axis("gunner", "pan", cfg)
 
 
 def open_tilt(cfg=None):
-    """Open PORT3 for gunner tilt."""
-    return _open_named("tilt", cfg, "tilt motor")
+    """Open the gunner tilt shaft."""
+    return open_axis("gunner", "tilt", cfg)
 
 
 def reconnect(name, cfg=None):
-    """Close one shaft and open the port in cfg. The other shaft stays as it is."""
+    """Close one shaft and open the port in cfg. The other shafts stay as they are."""
+    if name in ("pan", "tilt"):
+        name = _key("gunner", name)
     if name not in _motors:
         return None
-    label = "pan motor" if name == "pan" else "tilt motor"
     drive = _motors.get(name)
     _motors[name] = None
     if drive is not None:
         drive.close()
-    return _open_named(name, cfg or {}, label)
+    return _open_named(name, cfg or {}, name.replace("_", " "))
 
 
 def last_error(name):
@@ -538,7 +558,7 @@ def last_error(name):
 
 
 def close():
-    for name in ("pan", "tilt"):
+    for name in list(_motors):
         drive = _motors[name]
         _motors[name] = None
         if drive is not None:
@@ -550,22 +570,22 @@ def _live(name):
     return drive is not None and drive._run
 
 
-def connected():
-    return _live("pan")
+def connected(station="gunner"):
+    return _live(_key(station, "pan"))
 
 
-def tilt_connected():
-    return _live("tilt")
+def tilt_connected(station="gunner"):
+    return _live(_key(station, "tilt"))
 
 
-def set_dps(dps):
-    drive = _motors.get("pan")
+def set_dps(dps, station="gunner"):
+    drive = _motors.get(_key(station, "pan"))
     if drive is not None:
         drive.set_dps(dps)
 
 
-def set_tilt(dps):
-    drive = _motors.get("tilt")
+def set_tilt(dps, station="gunner"):
+    drive = _motors.get(_key(station, "tilt"))
     if drive is not None:
         drive.set_dps(dps)
 
@@ -577,8 +597,9 @@ def tune(name, **fields):
 
 
 def stop():
-    set_dps(0.0)
-    set_tilt(0.0)
+    for station in _STATIONS:
+        set_dps(0.0, station)
+        set_tilt(0.0, station)
 
 
 def _one_status(name):
@@ -589,4 +610,7 @@ def _one_status(name):
 
 
 def status():
-    return {"pan": _one_status("pan"), "tilt": _one_status("tilt")}
+    return {
+        station: {axis: _one_status(_key(station, axis)) for axis in _AXES}
+        for station in _STATIONS
+    }

@@ -629,31 +629,38 @@ _MOTOR_LIMITS = {
 _MOTOR0 = {"max_rpm": 300, "max_dps": 26, "accel_ms": 80, "decel_ms": 80, "sign": 1}
 
 
-def _motor_view(name):
+def _saved_motor(station, axis):
+    return commands._saved_motor(cfg, station, axis)
+
+
+def _motor_view(station, axis):
     from backend import pan_motor
-    src = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
+    src = _saved_motor(station, axis)
     row = {"sign": 1 if float(src.get("sign", 1) or 1) >= 0 else -1}
     for key, (lo, hi) in _MOTOR_LIMITS.items():
-        fallback = 24 if name == "tilt" and key == "max_dps" else _MOTOR0[key]
+        fallback = 24 if axis == "tilt" and key == "max_dps" else _MOTOR0[key]
         value = _num(src, key, fallback, lo, hi)
         row[key] = fallback if value is None else (int(value) if key != "max_dps" else round(value, 1))
-    live = pan_motor.status().get(name) or {}
+    live = (pan_motor.status().get(station) or {}).get(axis) or {}
     row["port"] = str(src.get("port") or "")
     row["connected"] = bool(live.get("connected"))
-    row["error"] = "" if row["connected"] else pan_motor.last_error(name)
+    row["error"] = "" if row["connected"] else pan_motor.last_error(f"{station}_{axis}")
     return row
 
 
 def _motors():
-    return {"pan": _motor_view("pan"), "tilt": _motor_view("tilt")}
+    return {
+        station: {axis: _motor_view(station, axis) for axis in ("pan", "tilt")}
+        for station in ("gunner", "commander")
+    }
 
 
 def _motor_ports():
     from backend import pan_motor
     saved = []
-    for name in ("pan", "tilt"):
-        src = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
-        saved.append(str(src.get("port") or ""))
+    for station in ("gunner", "commander"):
+        for axis in ("pan", "tilt"):
+            saved.append(str(_saved_motor(station, axis).get("port") or ""))
     return pan_motor.list_ports(saved)
 
 
@@ -668,43 +675,73 @@ def _motor_port(src, fallback):
     return text
 
 
+def _axis_row(station, axis, src):
+    cur = _saved_motor(station, axis)
+    row = dict(cur)
+    for key, (lo, hi) in _MOTOR_LIMITS.items():
+        fallback = _motor_view(station, axis)[key]
+        value = _num(src, key, fallback, lo, hi)
+        if value is None:
+            return None
+        row[key] = int(value) if key != "max_dps" else round(value, 1)
+    try:
+        row["sign"] = 1 if float(src.get("sign", row.get("sign", 1))) >= 0 else -1
+    except (TypeError, ValueError):
+        return None
+    port = _motor_port(src, row.get("port"))
+    if port is None:
+        return None
+    row["port"] = port
+    row["_changed"] = port != str(cur.get("port") or "")
+    return row
+
+
 def _set_motors(body):
     if not isinstance(body, dict):
         return "motors must be an object"
     from backend import pan_motor
-    reconnect = body.get("reconnect")
-    if reconnect not in (None, "", "pan", "tilt"):
-        return "reconnect must name pan or tilt"
-    for name in ("pan", "tilt"):
-        src = body.get(name) if isinstance(body.get(name), dict) else {}
-        cur = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
-        row = dict(cur)
-        for key, (lo, hi) in _MOTOR_LIMITS.items():
-            fallback = _motor_view(name)[key]
-            value = _num(src, key, fallback, lo, hi)
-            if value is None:
+    reconnect = str(body.get("reconnect") or "")
+    if reconnect in ("pan", "tilt"):
+        reconnect = f"gunner.{reconnect}"
+    if reconnect and reconnect not in ("gunner.pan", "gunner.tilt", "commander.pan", "commander.tilt"):
+        return "reconnect must name a station shaft"
+    parsed = {}
+    for station in ("gunner", "commander"):
+        block = body.get(station) if isinstance(body.get(station), dict) else {}
+        parsed[station] = {}
+        for axis in ("pan", "tilt"):
+            src = block.get(axis) if isinstance(block.get(axis), dict) else {}
+            if station == "gunner" and not block and isinstance(body.get(axis), dict):
+                src = body.get(axis)
+            row = _axis_row(station, axis, src)
+            if row is None:
+                if "port" in src and _motor_port(src, "") is None:
+                    return "port must be a device path"
                 return "motor values must be numbers"
-            row[key] = int(value) if key != "max_dps" else round(value, 1)
-        try:
-            row["sign"] = 1 if float(src.get("sign", row.get("sign", 1))) >= 0 else -1
-        except (TypeError, ValueError):
-            return "sign must be a number"
-        port = _motor_port(src, row.get("port"))
-        if port is None:
-            return "port must be a device path"
-        changed = port != str(cur.get("port") or "")
-        row["port"] = port
-        cfg[f"{name}_motor"] = row
-        pan_motor.tune(
-            name,
-            max_rpm=row["max_rpm"],
-            max_dps=row["max_dps"],
-            accel_ms=row["accel_ms"],
-            decel_ms=row["decel_ms"],
-            sign=row["sign"],
-        )
-        if changed or reconnect == name:
-            pan_motor.reconnect(name, row)
+            parsed[station][axis] = row
+    cfg["motors"] = {
+        station: {
+            axis: {key: value for key, value in parsed[station][axis].items() if key != "_changed"}
+            for axis in ("pan", "tilt")
+        }
+        for station in ("gunner", "commander")
+    }
+    cfg["pan_motor"] = dict(cfg["motors"]["gunner"]["pan"])
+    cfg["tilt_motor"] = dict(cfg["motors"]["gunner"]["tilt"])
+    for station in ("gunner", "commander"):
+        for axis in ("pan", "tilt"):
+            row = cfg["motors"][station][axis]
+            name = f"{station}_{axis}"
+            pan_motor.tune(
+                name,
+                max_rpm=row["max_rpm"],
+                max_dps=row["max_dps"],
+                accel_ms=row["accel_ms"],
+                decel_ms=row["decel_ms"],
+                sign=row["sign"],
+            )
+            if parsed[station][axis]["_changed"] or reconnect == f"{station}.{axis}":
+                pan_motor.reconnect(name, row)
     config.save(cfg)
     return None
 
@@ -859,12 +896,11 @@ def _open_configured():
 
 
 def main():
-    port = commands.open_link()
-    print(f"esp: {port or 'not connected'}", flush=True)
-    motor = commands.open_pan_motor(cfg.get("pan_motor"))
-    print(f"pan motor: {motor or 'not connected'}", flush=True)
-    tilt = commands.open_tilt_motor(cfg.get("tilt_motor"))
-    print(f"tilt motor: {tilt or 'not connected'}", flush=True)
+    link = commands.open_link()
+    print(f"esp: {link or 'not connected'}", flush=True)
+    for station, axes in commands.open_motors(cfg).items():
+        for axis, motor in axes.items():
+            print(f"{station} {axis}: {motor or 'not connected'}", flush=True)
     _open_configured()
     threading.Thread(target=_camera_loop, name="camera", daemon=True).start()
     threading.Thread(target=_detect_loop, name="detect", daemon=True).start()
