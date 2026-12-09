@@ -72,7 +72,7 @@ sticks:
     invert_pan: false
     invert_tilt: false
 pan_motor:
-  port: "/dev/serial/by-id/*FT8LB8Z83*"
+  port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT8LB8Z8-if03-port0"
   baud: 115200
   min_rpm: 30
   max_rpm: 300
@@ -81,7 +81,7 @@ pan_motor:
   decel_ms: 80
   sign: 1
 tilt_motor:
-  port: "/dev/serial/by-id/*FT8LB8Z82*"
+  port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT8LB8Z8-if02-port0"
   baud: 115200
   min_rpm: 30
   max_rpm: 300

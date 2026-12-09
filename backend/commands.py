@@ -239,14 +239,38 @@ def open_tilt_motor(cfg=None):
     return pan_motor.open_tilt(cfg or {})
 
 
-def open_link():
-    """Open the Espressif board on the current usbmodem port and enable the axes."""
-    global _link
-    ports = sorted(
+def _board_ports():
+    """ESP serial ports. The FT4232H motor box shares ttyUSB and is not the ESP."""
+    found = sorted(
         glob.glob("/dev/cu.usbmodem*")
         + glob.glob("/dev/ttyACM*")
         + glob.glob("/dev/ttyUSB*")
     )
+    motor = set()
+    by_id = Path("/dev/serial/by-id")
+    if by_id.is_dir():
+        for entry in by_id.iterdir():
+            if "FT8LB8Z8" not in entry.name:
+                continue
+            try:
+                motor.add(entry.resolve())
+            except OSError:
+                pass
+    kept = []
+    for port in found:
+        try:
+            if Path(port).resolve() in motor:
+                continue
+        except OSError:
+            continue
+        kept.append(port)
+    return kept
+
+
+def open_link():
+    """Open the Espressif board on the current usbmodem port and enable the axes."""
+    global _link
+    ports = _board_ports()
     if not ports:
         return None
     sys.path.insert(0, str(_ROOT / "laptop"))
