@@ -88,9 +88,9 @@ def add(station, dpan, dtilt, manual, by=None):
                 with _lock:
                     if station == "gunner" and not commander and _commander_owns_gunner():
                         return
-                    if not (station == "gunner" and pan_motor.connected()):
+                    if not pan_motor.connected(station):
                         angles[station]["pan"] = round(tel[0], 2)
-                    if not (station == "gunner" and pan_motor.tilt_connected()):
+                    if not pan_motor.tilt_connected(station):
                         angles[station]["tilt"] = round(tel[1], 2)
     with _lock:
         if estop:
@@ -110,16 +110,16 @@ def add(station, dpan, dtilt, manual, by=None):
         angles[station]["pan"] = round(pan, 2)
         angles[station]["tilt"] = round(tilt, 2)
         sent = (angles[station]["pan"], angles[station]["tilt"])
-        gunner = None
-        if station == "gunner":
-            gunner = ((pan - old_pan) / STICK_DT, (tilt - old_tilt) / STICK_DT)
+        rates = None
+        if pan_motor.connected(station) or pan_motor.tilt_connected(station):
+            rates = ((pan - old_pan) / STICK_DT, (tilt - old_tilt) / STICK_DT)
     if release:
         follow.reset(station)
         stop_rate(station)
     _move(station, *sent)
-    if gunner is not None:
-        pan_motor.set_dps(gunner[0])
-        pan_motor.set_tilt(gunner[1])
+    if rates is not None:
+        pan_motor.set_dps(rates[0], station)
+        pan_motor.set_tilt(rates[1], station)
 
 
 def _clip_rate(station, pan_dps, tilt_dps):
@@ -140,8 +140,8 @@ def drive(station, pan_dps, tilt_dps):
     """Hold a pan/tilt speed while auto-trace is on. The speed runs until the next command."""
     now = time.monotonic()
     tel = _telemetry(station)
-    motor_pan = station == "gunner" and pan_motor.connected()
-    motor_tilt = station == "gunner" and pan_motor.tilt_connected()
+    motor_pan = pan_motor.connected(station)
+    motor_tilt = pan_motor.tilt_connected(station)
     with _lock:
         if estop or not trace[station]:
             return
@@ -173,9 +173,9 @@ def drive(station, pan_dps, tilt_dps):
         changed = prev is None or abs(prev[0] - pan_dps) > 0.05 or abs(prev[1] - tilt_dps) > 0.05
         if not changed and now - _sent_at[station] < 0.1:
             if motor_pan:
-                pan_motor.set_dps(pan_dps)
+                pan_motor.set_dps(pan_dps, station)
             if motor_tilt:
-                pan_motor.set_tilt(tilt_dps)
+                pan_motor.set_tilt(tilt_dps, station)
             return
         _sent[station] = (pan_dps, tilt_dps)
         _sent_at[station] = now
@@ -190,11 +190,11 @@ def _axes(station):
 
 
 def _on_pan_motor(station):
-    return station == "gunner" and pan_motor.connected()
+    return pan_motor.connected(station)
 
 
 def _on_tilt_motor(station):
-    return station == "gunner" and pan_motor.tilt_connected()
+    return pan_motor.tilt_connected(station)
 
 
 def _move(station, pan, tilt):
@@ -210,9 +210,9 @@ def _move(station, pan, tilt):
 
 def _velocity(station, pan_dps, tilt_dps):
     if _on_pan_motor(station):
-        pan_motor.set_dps(pan_dps)
+        pan_motor.set_dps(pan_dps, station)
     if _on_tilt_motor(station):
-        pan_motor.set_tilt(tilt_dps)
+        pan_motor.set_tilt(tilt_dps, station)
     link = _link
     if link is None:
         return
@@ -227,6 +227,31 @@ def stop_rate(station):
     _hold[station] = (0.0, 0.0)
     _sent[station] = (0.0, 0.0)
     _velocity(station, 0.0, 0.0)
+
+
+def open_motors(cfg):
+    """Open every saved shaft. An empty port leaves that shaft closed."""
+    opened = {}
+    for station in ("gunner", "commander"):
+        opened[station] = {}
+        for axis in ("pan", "tilt"):
+            src = _saved_motor(cfg, station, axis)
+            src.setdefault("port", "")
+            opened[station][axis] = pan_motor.open_axis(station, axis, src)
+    return opened
+
+
+def _saved_motor(cfg, station, axis):
+    motors = cfg.get("motors") if isinstance(cfg, dict) else None
+    if isinstance(motors, dict):
+        block = motors.get(station)
+        if isinstance(block, dict) and isinstance(block.get(axis), dict):
+            return dict(block[axis])
+    if station == "gunner" and isinstance(cfg, dict):
+        old = cfg.get("pan_motor" if axis == "pan" else "tilt_motor")
+        if isinstance(old, dict):
+            return dict(old)
+    return {}
 
 
 def open_pan_motor(cfg=None):

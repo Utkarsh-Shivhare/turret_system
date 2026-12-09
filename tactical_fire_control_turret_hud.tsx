@@ -36,6 +36,23 @@ const MOTOR0 = {
   pan: { max_rpm: 300, max_dps: 26, accel_ms: 80, decel_ms: 80, sign: 1 },
   tilt: { max_rpm: 300, max_dps: 24, accel_ms: 80, decel_ms: 80, sign: 1 }
 };
+function motorState(src) {
+  const stations = {};
+  for (const station of ['gunner', 'commander']) {
+    const block = src && src[station] ? src[station] : {};
+    stations[station] = {
+      pan: { ...MOTOR0.pan, ...(block.pan || {}) },
+      tilt: { ...MOTOR0.tilt, ...(block.tilt || {}) }
+    };
+  }
+  if (src && src.pan && !src.gunner) {
+    stations.gunner = {
+      pan: { ...MOTOR0.pan, ...src.pan },
+      tilt: { ...MOTOR0.tilt, ...(src.tilt || {}) }
+    };
+  }
+  return stations;
+}
 const STICK0 = {
   speed: 1,
   sensitivity: 1,
@@ -607,11 +624,20 @@ function StickPane({ sticks, onSticks }) {
 }
 
 function MotorPane({ motors, onMotors, ports, onRefreshPorts }) {
-  const column = (axis, tone, title) => {
-    const row = { ...MOTOR0[axis], ...motors[axis] };
+  const column = (station, axis, tone, title) => {
+    const block = motors[station] || {};
+    const row = { ...MOTOR0[axis], ...block[axis] };
     const color = tone === 'cyan' ? 'text-cyan-400' : 'text-amber-400';
-    const set = (field, value) => onMotors({ ...motors, [axis]: { ...row, [field]: value } });
-    const choose = (path) => onMotors({ ...motors, [axis]: { ...row, port: path }, reconnect: axis });
+    const set = (field, value) => onMotors({
+      ...motors,
+      [station]: { ...block, [axis]: { ...row, [field]: value } }
+    });
+    const choose = (path) => onMotors({
+      ...motors,
+      [station]: { ...block, [axis]: { ...row, port: path } },
+      reconnect: `${station}.${axis}`
+    });
+    const known = ports.some((item) => item.path === row.port);
     return (
       <div className="flex flex-col gap-2">
         <span className={`font-mono text-xs font-bold tracking-wider ${color}`}>{title}</span>
@@ -619,30 +645,24 @@ function MotorPane({ motors, onMotors, ports, onRefreshPorts }) {
           <span className={row.connected ? 'text-emerald-400' : 'text-amber-400'}>
             {row.connected ? 'LINKED' : 'PORT MISSING'}
           </span>
-          <span className="text-[10px] text-slate-500 truncate">{row.port ? row.port.split('/').pop() : 'no port chosen'}</span>
         </div>
+        <select
+          value={row.port || ''}
+          onChange={(event) => choose(event.target.value)}
+          className="w-full px-2 py-1.5 rounded border border-slate-700 bg-slate-950 text-slate-100"
+          style={{ colorScheme: 'dark' }}
+        >
+          <option value="">No port</option>
+          {row.port && !known ? <option value={row.port}>{row.port.split('/').pop()} (missing)</option> : null}
+          {ports.map((item) => (
+            <option key={item.path} value={item.path}>
+              {item.name}{item.present ? '' : ' (missing)'}
+            </option>
+          ))}
+        </select>
         {row.error && !row.connected ? (
           <span className="text-[10px] text-rose-400 break-all">{row.error}</span>
         ) : null}
-        <div className="flex flex-col gap-1 max-h-40 overflow-auto">
-          {ports.length === 0 ? (
-            <span className="text-[10px] text-slate-500">No serial ports. Plug in the adapter and refresh.</span>
-          ) : ports.map((item) => (
-            <button
-              key={item.path}
-              type="button"
-              onClick={() => choose(item.path)}
-              className={`px-2 py-1.5 rounded border text-left ${
-                row.port === item.path
-                  ? 'border-cyan-500 bg-slate-900 text-slate-100'
-                  : 'border-slate-700 bg-slate-950 text-slate-300'
-              }`}
-            >
-              <span className="block">{item.name}</span>
-              <span className="block text-[10px] text-slate-500">{item.present ? 'on this machine' : 'missing'}</span>
-            </button>
-          ))}
-        </div>
         <TrackKnob
           label="MAX RPM"
           tone={tone}
@@ -696,7 +716,7 @@ function MotorPane({ motors, onMotors, ports, onRefreshPorts }) {
   return (
     <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] flex flex-col gap-4 font-mono text-xs">
       <div className="flex items-center justify-between gap-3">
-        <span className="text-slate-200 font-semibold tracking-wider">GUNNER MOTOR FOLLOW</span>
+        <span className="text-slate-200 font-semibold tracking-wider">MOTOR FOLLOW</span>
         <button
           type="button"
           onClick={onRefreshPorts}
@@ -706,12 +726,19 @@ function MotorPane({ motors, onMotors, ports, onRefreshPorts }) {
         </button>
       </div>
       <p className="text-[10px] text-slate-500">
-        Refresh reads the serial ports on this machine. Choose one to connect that shaft. A missing port stays closed until you pick a port that is plugged in.
+        Refresh reads the serial ports on this machine. Each shaft uses the same settings. Pick a port from the dropdown to connect it. No port leaves that shaft closed.
       </p>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {column('pan', 'cyan', 'PAN  PORT 4')}
-        {column('tilt', 'amber', 'TILT  PORT 3')}
-      </div>
+      {['gunner', 'commander'].map((station) => (
+        <div key={station} className="flex flex-col gap-3">
+          <span className={`font-mono text-xs font-bold tracking-wider ${station === 'gunner' ? 'text-cyan-300' : 'text-amber-300'}`}>
+            {station === 'gunner' ? 'GUNNER' : 'COMMANDER'}
+          </span>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            {column(station, 'pan', 'cyan', 'PAN')}
+            {column(station, 'tilt', 'amber', 'TILT')}
+          </div>
+        </div>
+      ))}
     </section>
   );
 }
@@ -1024,7 +1051,7 @@ export default function App() {
   const [aiConfidenceThreshold, setAiConfidenceThreshold] = useState(0.75);
   const [track, setTrack] = useState(TRACK0);
   const [sticks, setSticks] = useState({ gunner: { ...STICK0 }, commander: { ...STICK0 } });
-  const [motors, setMotors] = useState({ pan: { ...MOTOR0.pan }, tilt: { ...MOTOR0.tilt } });
+  const [motors, setMotors] = useState(motorState(null));
   const [motorPorts, setMotorPorts] = useState([]);
   const [configPane, setConfigPane] = useState('BORESIGHT');
   const [gunnerLimits, setGunnerLimits] = useState({ minPan: -120, maxPan: 120, minTilt: -20, maxTilt: 55 });
@@ -1099,12 +1126,7 @@ export default function App() {
               commander: { ...STICK0, ...s.sticks.commander }
             });
           }
-          if (s.motors) {
-            setMotors({
-              pan: { ...MOTOR0.pan, ...s.motors.pan },
-              tilt: { ...MOTOR0.tilt, ...s.motors.tilt }
-            });
-          }
+          if (s.motors) setMotors(motorState(s.motors));
         }
       }).catch(() => {});
     };
@@ -1145,17 +1167,9 @@ export default function App() {
   }, []);
   const saveMotors = useCallback((next) => {
     const { reconnect, ...rest } = next;
-    setMotors({
-      pan: { ...MOTOR0.pan, ...rest.pan },
-      tilt: { ...MOTOR0.tilt, ...rest.tilt }
-    });
+    setMotors(motorState(rest));
     api.motors(next).then((data) => {
-      if (data && data.motors) {
-        setMotors({
-          pan: { ...MOTOR0.pan, ...data.motors.pan },
-          tilt: { ...MOTOR0.tilt, ...data.motors.tilt }
-        });
-      }
+      if (data && data.motors) setMotors(motorState(data.motors));
     }).catch((err) => {
       setConfigToast(err.message || 'MOTOR PORT FAILED');
       setTimeout(() => setConfigToast(null), 2600);
