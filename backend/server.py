@@ -251,6 +251,7 @@ def _snapshot():
     }
     state["track"] = follow.gains()
     state["sticks"] = _sticks()
+    state["motors"] = _motors()
     state["gimbals"] = _gimbal_state()
     now = time.monotonic()
     held = {name: hold.view(name) for name in ("gunner", "commander")}
@@ -562,6 +563,10 @@ class Handler(BaseHTTPRequestHandler):
             err = _set_sticks(body)
             if err:
                 return self._send(400, {"error": err}, "application/json")
+        elif parts == ["api", "motors"]:
+            err = _set_motors(body)
+            if err:
+                return self._send(400, {"error": err}, "application/json")
         elif parts == ["api", "gimbal"]:
             err = _set_gimbal(body)
             if err:
@@ -686,6 +691,60 @@ def _set_sticks(body):
         row["invert_tilt"] = bool(src.get("invert_tilt", merged.get("invert_tilt", False)))
         block[name] = row
     cfg["sticks"] = block
+    config.save(cfg)
+    return None
+
+
+_MOTOR_LIMITS = {
+    "max_rpm": (30, 1000),
+    "max_dps": (1, 180),
+    "accel_ms": (10, 2000),
+    "decel_ms": (10, 2000),
+}
+_MOTOR0 = {"max_rpm": 300, "max_dps": 26, "accel_ms": 80, "decel_ms": 80, "sign": 1}
+
+
+def _motor_view(name):
+    src = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
+    row = {"sign": 1 if float(src.get("sign", 1) or 1) >= 0 else -1}
+    for key, (lo, hi) in _MOTOR_LIMITS.items():
+        fallback = 24 if name == "tilt" and key == "max_dps" else _MOTOR0[key]
+        value = _num(src, key, fallback, lo, hi)
+        row[key] = fallback if value is None else (int(value) if key != "max_dps" else round(value, 1))
+    return row
+
+
+def _motors():
+    return {"pan": _motor_view("pan"), "tilt": _motor_view("tilt")}
+
+
+def _set_motors(body):
+    if not isinstance(body, dict):
+        return "motors must be an object"
+    from backend import pan_motor
+    for name in ("pan", "tilt"):
+        src = body.get(name) if isinstance(body.get(name), dict) else {}
+        cur = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
+        row = dict(cur)
+        for key, (lo, hi) in _MOTOR_LIMITS.items():
+            fallback = _motor_view(name)[key]
+            value = _num(src, key, fallback, lo, hi)
+            if value is None:
+                return "motor values must be numbers"
+            row[key] = int(value) if key != "max_dps" else round(value, 1)
+        try:
+            row["sign"] = 1 if float(src.get("sign", row.get("sign", 1))) >= 0 else -1
+        except (TypeError, ValueError):
+            return "sign must be a number"
+        cfg[f"{name}_motor"] = row
+        pan_motor.tune(
+            name,
+            max_rpm=row["max_rpm"],
+            max_dps=row["max_dps"],
+            accel_ms=row["accel_ms"],
+            decel_ms=row["decel_ms"],
+            sign=row["sign"],
+        )
     config.save(cfg)
     return None
 
@@ -847,6 +906,10 @@ def main():
     http_port = int(os.environ.get("TURRET_PORT", "8000"))
     link = commands.open_link()
     print(f"esp: {link or 'not connected'}", flush=True)
+    motor = commands.open_pan_motor(cfg.get("pan_motor"))
+    print(f"pan motor: {motor or 'not connected'}", flush=True)
+    tilt = commands.open_tilt_motor(cfg.get("tilt_motor"))
+    print(f"tilt motor: {tilt or 'not connected'}", flush=True)
     httpd = ThreadingHTTPServer((host, http_port), Handler)
     threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
     print(f"hud: http://{host}:{http_port}/", flush=True)

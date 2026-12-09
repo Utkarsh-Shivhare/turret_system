@@ -32,6 +32,10 @@ import {
 
 
 const STICK_TICK_MS = 30;
+const MOTOR0 = {
+  pan: { max_rpm: 300, max_dps: 26, accel_ms: 80, decel_ms: 80, sign: 1 },
+  tilt: { max_rpm: 300, max_dps: 24, accel_ms: 80, decel_ms: 80, sign: 1 }
+};
 const STICK0 = {
   speed: 1,
   sensitivity: 1,
@@ -602,6 +606,80 @@ function StickPane({ sticks, onSticks }) {
   );
 }
 
+function MotorPane({ motors, onMotors }) {
+  const column = (axis, tone, title) => {
+    const row = { ...MOTOR0[axis], ...motors[axis] };
+    const color = tone === 'cyan' ? 'text-cyan-400' : 'text-amber-400';
+    const set = (field, value) => onMotors({ ...motors, [axis]: { ...row, [field]: value } });
+    return (
+      <div className="flex flex-col gap-2">
+        <span className={`font-mono text-xs font-bold tracking-wider ${color}`}>{title}</span>
+        <TrackKnob
+          label="MAX RPM"
+          tone={tone}
+          min={30}
+          max={600}
+          step={10}
+          value={row.max_rpm}
+          readout={`${Math.round(row.max_rpm)} rpm`}
+          onChange={(v) => set('max_rpm', v)}
+        />
+        <TrackKnob
+          label="FULL STICK (°/s)"
+          tone={tone}
+          min={2}
+          max={120}
+          step={1}
+          value={row.max_dps}
+          readout={`${Number(row.max_dps).toFixed(0)}°/s = max rpm`}
+          onChange={(v) => set('max_dps', v)}
+        />
+        <TrackKnob
+          label="ACCEL (ms)"
+          tone={tone}
+          min={10}
+          max={500}
+          step={10}
+          value={row.accel_ms}
+          readout={`${Math.round(row.accel_ms)} ms`}
+          onChange={(v) => set('accel_ms', v)}
+        />
+        <TrackKnob
+          label="DECEL (ms)"
+          tone={tone}
+          min={10}
+          max={500}
+          step={10}
+          value={row.decel_ms}
+          readout={`${Math.round(row.decel_ms)} ms`}
+          onChange={(v) => set('decel_ms', v)}
+        />
+        <button
+          type="button"
+          onClick={() => set('sign', row.sign >= 0 ? -1 : 1)}
+          className="px-2 py-1.5 rounded border border-slate-700 bg-slate-900 text-slate-200"
+        >
+          SHAFT {row.sign >= 0 ? 'NORMAL' : 'REVERSED'}
+        </button>
+      </div>
+    );
+  };
+  return (
+    <section className="p-4 rounded-xl bg-[#0F1318] border border-[#1E242B] flex flex-col gap-4 font-mono text-xs">
+      <div>
+        <span className="text-slate-200 font-semibold tracking-wider">GUNNER MOTOR FOLLOW</span>
+        <p className="text-[10px] text-slate-500 mt-1">
+          Pan is port 4 and tilt is port 3. Speed follows the stick, and the opposite side reverses the shaft. Full stick is the degrees per second that reaches max rpm. Accel and decel are how fast the drive catches that speed. Shaft reversed flips that motor only.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        {column('pan', 'cyan', 'PAN  PORT 4')}
+        {column('tilt', 'amber', 'TILT  PORT 3')}
+      </div>
+    </section>
+  );
+}
+
 function rtspHost(source) {
   try {
     const host = new URL(source).hostname;
@@ -910,6 +988,7 @@ export default function App() {
   const [aiConfidenceThreshold, setAiConfidenceThreshold] = useState(0.75);
   const [track, setTrack] = useState(TRACK0);
   const [sticks, setSticks] = useState({ gunner: { ...STICK0 }, commander: { ...STICK0 } });
+  const [motors, setMotors] = useState({ pan: { ...MOTOR0.pan }, tilt: { ...MOTOR0.tilt } });
   const [configPane, setConfigPane] = useState('BORESIGHT');
   const [gunnerLimits, setGunnerLimits] = useState({ minPan: -120, maxPan: 120, minTilt: -20, maxTilt: 55 });
   const [cmdLimits, setCmdLimits] = useState({ minPan: -180, maxPan: 180, minTilt: -15, maxTilt: 65 });
@@ -983,6 +1062,12 @@ export default function App() {
               commander: { ...STICK0, ...s.sticks.commander }
             });
           }
+          if (s.motors) {
+            setMotors({
+              pan: { ...MOTOR0.pan, ...s.motors.pan },
+              tilt: { ...MOTOR0.tilt, ...s.motors.tilt }
+            });
+          }
         }
       }).catch(() => {});
     };
@@ -1020,6 +1105,10 @@ export default function App() {
   const saveSticks = useCallback((next) => {
     setSticks(next);
     api.sticks(next);
+  }, []);
+  const saveMotors = useCallback((next) => {
+    setMotors(next);
+    api.motors(next);
   }, []);
 
   const triggerAutoZero = (station) => {
@@ -1674,6 +1763,7 @@ export default function App() {
                 {[
                   { id: 'BORESIGHT', label: 'BORESIGHT' },
                   { id: 'JOYSTICK', label: 'JOYSTICK' },
+                  { id: 'MOTORS', label: 'MOTORS' },
                   { id: 'TRACE', label: 'TRACE' }
                 ].map((tab) => (
                   <button
@@ -1705,6 +1795,8 @@ export default function App() {
                 />
               ) : configPane === 'JOYSTICK' ? (
                 <StickPane sticks={sticks} onSticks={saveSticks} />
+              ) : configPane === 'MOTORS' ? (
+                <MotorPane motors={motors} onMotors={saveMotors} />
               ) : (
               <>
               {/* Two-Column Station Calibration Grid: Gunner vs Commander MMG */}
