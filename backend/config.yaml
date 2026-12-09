@@ -29,8 +29,8 @@ stations:
   gunner:
     active: eo
     eo:
-      kind: file
-      source: app/public/DJI_0342_h264.mp4
+      kind: usb
+      source: '1'
     ir:
       kind: file
       source: app/public/DJI_0342_h264.mp4
@@ -72,7 +72,7 @@ sticks:
     invert_pan: false
     invert_tilt: false
 pan_motor:
-  port: /dev/cu.usbserial-FT8LB8Z83
+  port: "/dev/serial/by-id/*FT8LB8Z83*"
   baud: 115200
   min_rpm: 30
   max_rpm: 300
@@ -81,7 +81,7 @@ pan_motor:
   decel_ms: 80
   sign: 1
 tilt_motor:
-  port: /dev/cu.usbserial-FT8LB8Z82
+  port: "/dev/serial/by-id/*FT8LB8Z82*"
   baud: 115200
   min_rpm: 30
   max_rpm: 300
