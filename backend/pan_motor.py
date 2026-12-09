@@ -14,6 +14,7 @@ import atexit
 import glob
 import threading
 import time
+from pathlib import Path
 
 RELEASE_S = 0.12
 DEADBAND_DPS = 0.4
@@ -44,6 +45,7 @@ P13_36 = 1336
 P13_53 = 1353
 
 _motors = {"pan": None, "tilt": None}
+_errors = {"pan": "", "tilt": ""}
 _shutdown_registered = False
 
 
@@ -90,10 +92,71 @@ def _pick_port(preferred):
     return None
 
 
+def _resolve_port(preferred):
+    """Use the chosen path only. A missing choice stays closed instead of grabbing another port."""
+    if not preferred:
+        return None
+    found = sorted(glob.glob(str(preferred)))
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
+def _port_label(path):
+    name = Path(path).name
+    if "-if" in name:
+        head, _, tail = name.rpartition("-if")
+        serial = head.split("_")[-1] or head
+        return f"{serial} if{tail.split('-')[0]}"
+    return name
+
+
+def list_ports(remember=()):
+    """Serial ports plugged in now, plus any saved path that is currently missing."""
+    rows = []
+    seen_real = set()
+    seen_path = set()
+
+    def add(path, present):
+        text = str(path)
+        if not text or text in seen_path:
+            return
+        real = text
+        if present:
+            try:
+                real = str(Path(text).resolve())
+            except OSError:
+                return
+            if real in seen_real:
+                return
+            seen_real.add(real)
+        seen_path.add(text)
+        rows.append({"path": text, "name": _port_label(text), "present": bool(present)})
+
+    by_id = Path("/dev/serial/by-id")
+    if by_id.is_dir():
+        for entry in sorted(by_id.iterdir()):
+            add(entry, True)
+    for pattern in ("/dev/cu.usbserial*", "/dev/ttyUSB*", "/dev/ttyACM*", "/dev/cu.usbmodem*"):
+        for path in sorted(glob.glob(pattern)):
+            add(path, True)
+    for path in remember:
+        text = str(path or "")
+        if not text or text in seen_path:
+            continue
+        found = sorted(glob.glob(text))
+        if len(found) == 1:
+            add(found[0], True)
+        else:
+            add(text, False)
+    return rows
+
+
 class _Drive:
     def __init__(self, cfg, label):
         self.label = label
-        self.port = _pick_port(cfg.get("port") or _DEFAULTS["port"])
+        chosen = cfg.get("port") if isinstance(cfg, dict) else None
+        self.port = _resolve_port(chosen) if chosen else _pick_port("")
         self.baud = int(cfg.get("baud", _DEFAULTS["baud"]))
         self.slave = int(cfg.get("slave", _DEFAULTS["slave"]))
         self.min_rpm = int(cfg.get("min_rpm", _DEFAULTS["min_rpm"]))
@@ -429,14 +492,18 @@ def _open_named(name, cfg, label):
         return current.port if current._run else None
     drive = _Drive(cfg or {}, label)
     if not drive.port:
+        _errors[name] = "that port is not on this machine"
         return None
     try:
         port = drive.open()
     except Exception as exc:
+        _errors[name] = str(exc)
         print(f"{label}: {exc}", flush=True)
         return None
     if port is None:
+        _errors[name] = "that port is not on this machine"
         return None
+    _errors[name] = ""
     _motors[name] = drive
     if not _shutdown_registered:
         atexit.register(_shutdown)
@@ -452,6 +519,22 @@ def open(cfg=None):
 def open_tilt(cfg=None):
     """Open PORT3 for gunner tilt."""
     return _open_named("tilt", cfg, "tilt motor")
+
+
+def reconnect(name, cfg=None):
+    """Close one shaft and open the port in cfg. The other shaft stays as it is."""
+    if name not in _motors:
+        return None
+    label = "pan motor" if name == "pan" else "tilt motor"
+    drive = _motors.get(name)
+    _motors[name] = None
+    if drive is not None:
+        drive.close()
+    return _open_named(name, cfg or {}, label)
+
+
+def last_error(name):
+    return _errors.get(name, "")
 
 
 def close():

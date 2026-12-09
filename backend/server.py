@@ -453,6 +453,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, _snapshot(), "application/json")
         if self.path == "/api/cameras":
             return self._send(200, {"cameras": _camera_list()}, "application/json")
+        if self.path == "/api/motor-ports":
+            return self._send(200, {"ports": _motor_ports()}, "application/json")
         if self.path.startswith("/stream/"):
             bits = [p for p in urlparse(self.path).path.split("/") if p]
             if len(bits) == 4 and bits[2] == "raw":
@@ -567,6 +569,7 @@ class Handler(BaseHTTPRequestHandler):
             err = _set_motors(body)
             if err:
                 return self._send(400, {"error": err}, "application/json")
+            return self._send(200, {"ok": True, "motors": _motors()}, "application/json")
         elif parts == ["api", "gimbal"]:
             err = _set_gimbal(body)
             if err:
@@ -705,12 +708,17 @@ _MOTOR0 = {"max_rpm": 300, "max_dps": 26, "accel_ms": 80, "decel_ms": 80, "sign"
 
 
 def _motor_view(name):
+    from backend import pan_motor
     src = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
     row = {"sign": 1 if float(src.get("sign", 1) or 1) >= 0 else -1}
     for key, (lo, hi) in _MOTOR_LIMITS.items():
         fallback = 24 if name == "tilt" and key == "max_dps" else _MOTOR0[key]
         value = _num(src, key, fallback, lo, hi)
         row[key] = fallback if value is None else (int(value) if key != "max_dps" else round(value, 1))
+    live = pan_motor.status().get(name) or {}
+    row["port"] = str(src.get("port") or "")
+    row["connected"] = bool(live.get("connected"))
+    row["error"] = "" if row["connected"] else pan_motor.last_error(name)
     return row
 
 
@@ -718,10 +726,33 @@ def _motors():
     return {"pan": _motor_view("pan"), "tilt": _motor_view("tilt")}
 
 
+def _motor_ports():
+    from backend import pan_motor
+    saved = []
+    for name in ("pan", "tilt"):
+        src = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
+        saved.append(str(src.get("port") or ""))
+    return pan_motor.list_ports(saved)
+
+
+def _motor_port(src, fallback):
+    if not isinstance(src, dict) or "port" not in src:
+        return str(fallback or "")
+    text = str(src.get("port") or "").strip()
+    if any(ch in text for ch in "\n\r\x00") or ".." in text:
+        return None
+    if text and not text.startswith("/dev/"):
+        return None
+    return text
+
+
 def _set_motors(body):
     if not isinstance(body, dict):
         return "motors must be an object"
     from backend import pan_motor
+    reconnect = body.get("reconnect")
+    if reconnect not in (None, "", "pan", "tilt"):
+        return "reconnect must name pan or tilt"
     for name in ("pan", "tilt"):
         src = body.get(name) if isinstance(body.get(name), dict) else {}
         cur = cfg.get(f"{name}_motor") if isinstance(cfg.get(f"{name}_motor"), dict) else {}
@@ -736,6 +767,11 @@ def _set_motors(body):
             row["sign"] = 1 if float(src.get("sign", row.get("sign", 1))) >= 0 else -1
         except (TypeError, ValueError):
             return "sign must be a number"
+        port = _motor_port(src, row.get("port"))
+        if port is None:
+            return "port must be a device path"
+        changed = port != str(cur.get("port") or "")
+        row["port"] = port
         cfg[f"{name}_motor"] = row
         pan_motor.tune(
             name,
@@ -745,6 +781,8 @@ def _set_motors(body):
             decel_ms=row["decel_ms"],
             sign=row["sign"],
         )
+        if changed or reconnect == name:
+            pan_motor.reconnect(name, row)
     config.save(cfg)
     return None
 

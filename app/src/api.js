@@ -27,7 +27,22 @@ export const ai = (station, on) => send(`/api/station/${station}/ai`, { on });
 export const trace = (station, on) => send(`/api/station/${station}/trace`, { on });
 export const track = (gains) => send("/api/track", gains);
 export const sticks = (profiles) => send("/api/sticks", profiles);
-export const motors = (profiles) => send("/api/motors", profiles);
+export const motors = (profiles) =>
+  fetch("/api/motors", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(profiles || {})
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "motor port did not connect");
+    return data;
+  });
+export const motorPorts = () =>
+  fetch("/api/motor-ports").then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || "could not list ports");
+    return data;
+  });
 export const gimbalZoomSteps = (host, sensor, steps) =>
   fetch("/api/gimbal", {
     method: "POST",
