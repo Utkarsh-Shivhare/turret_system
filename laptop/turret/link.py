@@ -172,12 +172,29 @@ class TurretLink:
             self._last_tx = time.monotonic()
             self.stats.tx_frames += 1
 
+    def _port_gone(self, exc) -> bool:
+        err = getattr(exc, "errno", None)
+        text = str(exc).lower()
+        if (
+            err in (5, 6, 19)
+            or "device not configured" in text
+            or "no such device" in text
+            or "input/output error" in text
+        ):
+            if self._running:
+                log.error("serial unplugged: %s", exc)
+            self._running = False
+            return True
+        return False
+
     def _heartbeat_loop(self) -> None:
         while self._running:
             if self.heartbeat_enabled and time.monotonic() - self._last_tx >= self._heartbeat_period:
                 try:
                     self.heartbeat()
                 except Exception as e:
+                    if self._port_gone(e):
+                        break
                     log.error("heartbeat failed: %s", e)
             time.sleep(self._heartbeat_period / 4)
 
@@ -186,6 +203,8 @@ class TurretLink:
             try:
                 data = self._transport.read(256)
             except Exception as e:
+                if self._port_gone(e):
+                    break
                 log.error("serial read failed: %s", e)
                 time.sleep(0.05)
                 continue

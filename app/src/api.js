@@ -27,6 +27,7 @@ export const ai = (station, on) => send(`/api/station/${station}/ai`, { on });
 export const trace = (station, on) => send(`/api/station/${station}/trace`, { on });
 export const track = (gains) => send("/api/track", gains);
 export const sticks = (profiles) => send("/api/sticks", profiles);
+export const motors = (profiles) => send("/api/motors", profiles);
 export const gimbalZoomSteps = (host, sensor, steps) =>
   fetch("/api/gimbal", {
     method: "POST",

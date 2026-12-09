@@ -1,6 +1,7 @@
 """ESP calls. Each function writes the value and, when the board is connected, sends it.
 
 Gunner is main pan/tilt. Commander is search pan/tilt.
+On the Mac, gunner pan is the PORT4 R6L and gunner tilt is the PORT3 R6L.
 The board has no roll axis: the HUD tilt stick is tilt (pitch), the pan stick is pan.
 """
 import glob
@@ -9,10 +10,12 @@ import threading
 import time
 from pathlib import Path
 
-from backend import follow
+from backend import follow, pan_motor
 
 _lock = threading.Lock()
 MANUAL_HOLD = 0.15
+# The HUD stick sends one degree step every 30 ms, so the rate is that step / 0.03.
+STICK_DT = 0.03
 # Commander steps on the gunner turret outrank the gunner's own stick while this is fresh.
 OVERRIDE_HOLD = 0.5
 _ROOT = Path(__file__).resolve().parents[1]
@@ -85,8 +88,10 @@ def add(station, dpan, dtilt, manual, by=None):
                 with _lock:
                     if station == "gunner" and not commander and _commander_owns_gunner():
                         return
-                    angles[station]["pan"] = round(tel[0], 2)
-                    angles[station]["tilt"] = round(tel[1], 2)
+                    if not (station == "gunner" and pan_motor.connected()):
+                        angles[station]["pan"] = round(tel[0], 2)
+                    if not (station == "gunner" and pan_motor.tilt_connected()):
+                        angles[station]["tilt"] = round(tel[1], 2)
     with _lock:
         if estop:
             return
@@ -99,14 +104,22 @@ def add(station, dpan, dtilt, manual, by=None):
                 _override_at["gunner"] = time.monotonic()
         elif not trace[station] or time.monotonic() - _manual_at[station] < MANUAL_HOLD:
             return
-        pan, tilt = _clamp(station, angles[station]["pan"] + dpan, angles[station]["tilt"] + dtilt)
+        old_pan = angles[station]["pan"]
+        old_tilt = angles[station]["tilt"]
+        pan, tilt = _clamp(station, old_pan + dpan, old_tilt + dtilt)
         angles[station]["pan"] = round(pan, 2)
         angles[station]["tilt"] = round(tilt, 2)
         sent = (angles[station]["pan"], angles[station]["tilt"])
+        gunner = None
+        if station == "gunner":
+            gunner = ((pan - old_pan) / STICK_DT, (tilt - old_tilt) / STICK_DT)
     if release:
         follow.reset(station)
         stop_rate(station)
     _move(station, *sent)
+    if gunner is not None:
+        pan_motor.set_dps(gunner[0])
+        pan_motor.set_tilt(gunner[1])
 
 
 def _clip_rate(station, pan_dps, tilt_dps):
@@ -127,12 +140,14 @@ def drive(station, pan_dps, tilt_dps):
     """Hold a pan/tilt speed while auto-trace is on. The speed runs until the next command."""
     now = time.monotonic()
     tel = _telemetry(station)
+    motor_pan = station == "gunner" and pan_motor.connected()
+    motor_tilt = station == "gunner" and pan_motor.tilt_connected()
     with _lock:
         if estop or not trace[station]:
             return
         if station == "gunner" and _commander_owns_gunner(now):
             return
-        if tel is not None:
+        if tel is not None and not motor_pan and not motor_tilt:
             angles[station]["pan"] = round(tel[0], 2)
             angles[station]["tilt"] = round(tel[1], 2)
         else:
@@ -144,6 +159,12 @@ def drive(station, pan_dps, tilt_dps):
                 angles[station]["pan"] + held[0] * dt,
                 angles[station]["tilt"] + held[1] * dt,
             )
+            if tel is not None:
+                if not motor_pan:
+                    pan = tel[0]
+                if not motor_tilt:
+                    tilt = tel[1]
+                pan, tilt = _clamp(station, pan, tilt)
             angles[station]["pan"] = round(pan, 2)
             angles[station]["tilt"] = round(tilt, 2)
         pan_dps, tilt_dps = _clip_rate(station, round(float(pan_dps), 2), round(float(tilt_dps), 2))
@@ -151,6 +172,10 @@ def drive(station, pan_dps, tilt_dps):
         prev = _sent[station]
         changed = prev is None or abs(prev[0] - pan_dps) > 0.05 or abs(prev[1] - tilt_dps) > 0.05
         if not changed and now - _sent_at[station] < 0.1:
+            if motor_pan:
+                pan_motor.set_dps(pan_dps)
+            if motor_tilt:
+                pan_motor.set_tilt(tilt_dps)
             return
         _sent[station] = (pan_dps, tilt_dps)
         _sent_at[station] = now
@@ -164,28 +189,54 @@ def _axes(station):
     return p.Axis.SEARCH_PAN, p.Axis.SEARCH_TILT
 
 
+def _on_pan_motor(station):
+    return station == "gunner" and pan_motor.connected()
+
+
+def _on_tilt_motor(station):
+    return station == "gunner" and pan_motor.tilt_connected()
+
+
 def _move(station, pan, tilt):
     link = _link
     if link is None:
         return
     pan_axis, tilt_axis = _axes(station)
-    link.set_position(pan_axis, pan, 60.0)
-    link.set_position(tilt_axis, tilt, 60.0)
+    if not _on_pan_motor(station):
+        link.set_position(pan_axis, pan, 60.0)
+    if not _on_tilt_motor(station):
+        link.set_position(tilt_axis, tilt, 60.0)
 
 
 def _velocity(station, pan_dps, tilt_dps):
+    if _on_pan_motor(station):
+        pan_motor.set_dps(pan_dps)
+    if _on_tilt_motor(station):
+        pan_motor.set_tilt(tilt_dps)
     link = _link
     if link is None:
         return
     pan_axis, tilt_axis = _axes(station)
-    link.set_velocity(pan_axis, float(pan_dps))
-    link.set_velocity(tilt_axis, float(tilt_dps))
+    if not _on_pan_motor(station):
+        link.set_velocity(pan_axis, float(pan_dps))
+    if not _on_tilt_motor(station):
+        link.set_velocity(tilt_axis, float(tilt_dps))
 
 
 def stop_rate(station):
     _hold[station] = (0.0, 0.0)
     _sent[station] = (0.0, 0.0)
     _velocity(station, 0.0, 0.0)
+
+
+def open_pan_motor(cfg=None):
+    """Open the PORT4 R6L for gunner pan. No port leaves pan on the ESP."""
+    return pan_motor.open(cfg or {})
+
+
+def open_tilt_motor(cfg=None):
+    """Open the PORT3 R6L for gunner tilt. No port leaves tilt on the ESP."""
+    return pan_motor.open_tilt(cfg or {})
 
 
 def open_link():
@@ -276,6 +327,7 @@ def set_estop(on):
     if estop:
         follow.reset("gunner")
         follow.reset("commander")
+        pan_motor.stop()
     if _link is not None and estop:
         _link.stop_all()
 
@@ -343,4 +395,5 @@ def view():
     link = _link
     tel = None if link is None or link.latest is None else link.latest[1]
     state["esp"] = None if tel is None else [round(a, 2) for a in tel.angles]
+    state["pan_motor"] = pan_motor.status()
     return state
